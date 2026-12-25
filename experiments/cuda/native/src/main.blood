@@ -1,0 +1,81 @@
+namespace ndcuda
+
+priv extern service Device {
+    priv fn open(path: [u8], slots: u32) -> i32 = "nd_open";
+    priv fn token(i: u32, id: u32) = "nd_token";
+    priv fn embed(b: u32) = "nd_embed";
+    priv fn norm(w: u32) = "nd_norm";
+    priv fn mm(w: u32, src: u32, dst: u32, n: u32, rows: u32, add: u32) = "nd_mm";
+    priv fn gate() = "nd_gate";
+    priv fn attn(layer: u32, prefix: u32, tail: u32, group: u32) = "nd_attn";
+    priv fn read() = "nd_read";
+    priv fn best(i: u32) -> u32 = "nd_best";
+    priv fn start() = "nd_start";
+    priv fn end() = "nd_end";
+}
+
+// Buffers: residual, RMS, Q, K, V, attention, gate, up, scratch, scratch, logits.
+priv fn forward(b: u32, p: u32, t: u32, group: u32) needs { Device } {
+    Device.embed(b)
+    for layer in 0u32..22 {
+        let w = 3u32 + layer * 9
+        Device.norm(w)
+        Device.mm(w+1, 1, 2, 2048, 2048, 0)
+        Device.mm(w+2, 1, 3, 2048, 256, 0)
+        Device.mm(w+3, 1, 4, 2048, 256, 0)
+        Device.attn(layer, p, t, group)
+        Device.mm(w+4, 5, 0, 2048, 2048, 1)
+        Device.norm(w+5)
+        Device.mm(w+6, 1, 6, 2048, 5632, 0)
+        Device.mm(w+7, 1, 7, 2048, 5632, 0)
+        Device.gate()
+        Device.mm(w+8, 6, 0, 5632, 2048, 1)
+    }
+}
+
+priv fn number(x: str) -> u32 {
+    std.num.parse_u32(x) catch { _ => 99999u32 }
+}
+
+priv fn run(a: Vec<str>) -> u8 needs { Device, std.sys.Stdio } {
+    if a.len()<6 || a.len()>2053 { return 1 }
+    let b=number(a[1])
+    let n=number(a[2])
+    let group=number(a[3])
+    if b!=1 && b!=8 && b!=16 { return 2 }
+    if n<1 || n>2048 || (group!=1 && group!=2 && group!=4) || group>b { return 3 }
+    let p=(a.len()-5).to_u32()
+    if p+n>2048 || (a[4]!="same" && a[4]!="split") { return 4 }
+    for i in 5u64..a.len() { if number(a[i])>=32000 { return 5 } }
+    let rc=Device.open(a[0],p+n*b)
+    if rc!=0 { std.sys.Stdio.eprintln("GGUF open failed $rc"); return 6 }
+    for i in 0u32..p {
+        Device.token(0,number(a[5+i.to_u64()]))
+        forward(1,i+1,0,1)
+    }
+    let seed=number(a[a.len()-1])
+    for i in 0u32..b {
+        Device.token(i,if a[4]=="split" { (seed+i)%32000 } else { seed })
+    }
+    let lines: str=""
+    Device.start()
+    for step in 0u32..n {
+        forward(b,p,step+1,group)
+        Device.norm(1)
+        Device.mm(2,1,10,2048,32000,0)
+        Device.read()
+        for i in 0u32..b {
+            let id=Device.best(i)
+            Device.token(i,id)
+            lines.push("$id ")
+        }
+        lines.push("\n")
+    }
+    Device.end()
+    let _ = try std.sys.Stdio.write_out(lines)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { Device } { run(std.os.args()) }
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "ndcuda"
+    src: "src"
+    entry: "ndcuda.main"
+    caps: [.Env, .Stdio, .Fs]
+    ffi: Ffi {
+        symbols: ["nd_*"]
+        windows: Link {
+            c_sources: ["bridge.c"]
+            include_dirs: ["build","cuda_headers"]
+            libs: ["cuda","bcrypt"]
+        }
+    }
+}

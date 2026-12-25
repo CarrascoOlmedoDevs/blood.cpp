@@ -1,0 +1,97 @@
+// Single process, one CUDA context. Blood owns the graph and decode loop.
+#include <windows.h>
+#include <bcrypt.h>
+#include <cuda.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <float.h>
+#include <stdlib.h>
+#include <string.h>
+#include "weights.h"
+#define CHECK(expr) do { CUresult rc=(expr); if(rc){const char *why=0;cuGetErrorString(rc,&why);fprintf(stderr,"CUDA line %d: %s\n",__LINE__,why?why:"unknown");exit(2);} } while(0)
+typedef CUdeviceptr Ptr;
+static Ptr weights,cache,buf[12];
+static CUfunction embed,rms,mm,gate,rope,attend;
+static int B,capacity;
+static CUevent start,stop;
+static CUmodule mod;
+#define FN(f) CHECK(cuModuleGetFunction(&f,mod,#f))
+#define RUN(f,gx,gy,threads,...) do { void *args[]={__VA_ARGS__}; CHECK(cuLaunchKernel(f,gx,gy,1,threads,1,1,0,0,args,0)); } while(0)
+int nd_open(const unsigned char *path,uint64_t len,int slots){
+    if(!len||len>=4096||slots<1||slots>32768)return 1;
+    wchar_t file[4097];
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(LPCCH)path,(int)len,file,4096);
+    if(!n)return 1;
+    file[n]=0;
+    FILE *f=_wfopen(file,L"rb");
+    if(!f)return 2;
+    const unsigned size=637699456;
+    unsigned char *bytes=malloc(size),sha[32];
+    if(!bytes||fread(bytes,1,size,f)!=size||fgetc(f)!=EOF)return 3;
+    fclose(f);
+    if(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,NULL,0,bytes,size,sha,32)||memcmp(expected,sha,32))return 4;
+    CHECK(cuInit(0));
+    CUdevice dev; CUcontext ctx;
+    CHECK(cuDeviceGet(&dev,0));
+    CHECK(cuDevicePrimaryCtxRetain(&ctx,dev));
+    CHECK(cuCtxSetCurrent(ctx));
+    CHECK(cuModuleLoadData(&mod,ptx));
+    FN(embed); FN(rms); FN(mm); FN(gate); FN(rope); FN(attend);
+    capacity=slots;
+    CHECK(cuMemAlloc(&weights,size));
+    CHECK(cuMemcpyHtoD(weights,bytes,size));
+    free(bytes);
+    CHECK(cuMemAlloc(&cache,22ull*slots*1024));
+    for(int i=0;i<12;i++) CHECK(cuMemAlloc(&buf[i],16*(i==10?32000:5632)*4));
+    CHECK(cuEventCreate(&start,0)); CHECK(cuEventCreate(&stop,0));
+    return 0;
+}
+static int ids[16];
+void nd_token(int i,int id){
+    if((unsigned)i>=16||(unsigned)id>=32000)exit(3);
+    ids[i]=id;
+}
+void nd_embed(int b){
+    if(b!=1&&b!=8&&b!=16)exit(4);
+    B=b;
+    CHECK(cuMemcpyHtoD(buf[11],ids,b*4));
+    Ptr w=weights+offset[0];
+    RUN(embed,8,B,256,&w,&buf[11],&buf[0]);
+}
+void nd_norm(int weight){
+    Ptr w=weights+offset[weight];
+    RUN(rms,B,1,256,&w,&buf[0],&buf[1]);
+}
+void nd_mm(int weight,int src,int dst,int n,int rows,int add){
+    Ptr w=weights+offset[weight];
+    RUN(mm,rows/8,B,256,&w,&buf[src],&buf[dst],&n,&rows,&add);
+}
+void nd_gate(void){
+    RUN(gate,22*B,1,256,&buf[6],&buf[7]);
+}
+void nd_attn(int layer,int p,int t,int group){
+    int pos=p+t-1,slot=t?p+(t-1)*B:p-1;
+    if(pos<0||pos>=2048||slot+B>capacity||group<1||group>4||B%group)exit(5);
+    Ptr kv=cache+1024ull*layer*capacity;
+    RUN(rope,32,B,32,&buf[2],&buf[3],&buf[4],&kv,&pos,&slot);
+    RUN(attend,B/group,4,256*group,&buf[2],&kv,&buf[5],&p,&t,&B);
+}
+static float logits[16*32000];
+void nd_read(void){
+    CHECK(cuMemcpyDtoH(logits,buf[10],B*32000*4));
+}
+int nd_best(int i){
+    float *a=logits+32000*i;
+    int id=0;
+    for(int j=0;j<32000;j++){
+        if(!_finite(a[j]))exit(6);
+        if(a[j]>a[id])id=j;
+    }
+    return id;
+}
+void nd_start(void){CHECK(cuEventRecord(start,0));}
+void nd_end(void){
+    CHECK(cuEventRecord(stop,0)); CHECK(cuEventSynchronize(stop));
+    float ms; CHECK(cuEventElapsedTime(&ms,start,stop));
+    printf("elapsed_ms %.6f\n",ms);
+}
