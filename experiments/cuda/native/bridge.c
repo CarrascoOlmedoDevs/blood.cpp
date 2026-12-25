@@ -11,9 +11,9 @@
 #define CHECK(expr) do { CUresult rc=(expr); if(rc){const char *why=0;cuGetErrorString(rc,&why);fprintf(stderr,"CUDA line %d: %s\n",__LINE__,why?why:"unknown");exit(2);} } while(0)
 typedef CUdeviceptr Ptr;
 static Ptr weights,cache,buf[12];
-static CUfunction grouped,embed,rms,mm,gate,rope,attend;
+static CUfunction tensor,grouped,embed,rms,mm,gate,rope,attend;
 static int B,capacity,reuse=1;
-static int parallel,decoding,graph_mode,step;
+static int tensor_decode,tensor_prompt,parallel,decoding,graph_mode,step;
 static CUstream stream;
 static CUgraph graph;
 static CUgraphExec replay;
@@ -23,6 +23,8 @@ static int enabled(const char *key){
     return v && !strcmp(v,"1");
 }
 int nd_chunk(void){
+    tensor_decode=enabled("BF_TENSOR");
+    tensor_prompt=enabled("BF_TENSOR_PP");
     parallel=enabled("BF_PREFILL");
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&pp_start);
@@ -61,7 +63,7 @@ int nd_open(const unsigned char *path,uint64_t len,int slots){
     CHECK(cuDevicePrimaryCtxRetain(&ctx,dev));
     CHECK(cuCtxSetCurrent(ctx));
     CHECK(cuModuleLoadData(&mod,ptx));
-    FN(grouped); FN(embed); FN(rms); FN(mm); FN(gate); FN(rope); FN(attend);
+    FN(tensor); FN(grouped); FN(embed); FN(rms); FN(mm); FN(gate); FN(rope); FN(attend);
     capacity=slots;
     CHECK(cuMemAlloc(&weights,size));
     CHECK(cuMemcpyHtoD(weights,bytes,size));
@@ -98,6 +100,10 @@ void nd_norm(int weight){
 void nd_mm(int weight,int src,int dst,int n,int rows,int add){
     if(replay)return;
     Ptr w=weights+offset[weight];
+    if(B%8==0&&reuse&&rows!=32000&&(decoding?tensor_decode:tensor_prompt)){
+        RUN(tensor,rows/16,B/8,128,&w,&buf[src],&buf[dst],&n,&rows,&add);
+        return;
+    }
     if(B%8==0&&reuse&&rows!=32000){RUN(grouped,rows/8,B/8,256,&w,&buf[src],&buf[dst],&n,&rows,&add);return;}
     RUN(mm,rows/8,B,256,&w,&buf[src],&buf[dst],&n,&rows,&add);
 }
