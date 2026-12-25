@@ -1,8 +1,11 @@
-/// Encoders for the private-tail and prefill attention kernels. Stub: ticket M3-2 writes the bodies.
+/// Encoders for the private-tail and prefill attention kernels in `attn_tail.metal`.
 namespace bcpp
 
 @derive(Copy)
 pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe }
+
+/// Threads per threadgroup: 8 simdgroups of 32. Matches `ATTN_TAIL_SG` in `attn_tail.metal`.
+priv const ATTN_TAIL_THREADS: u32 = 256
 
 pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
     let r = s.heads / s.kv_heads
@@ -15,10 +18,26 @@ pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fa
 /// Writes part `a.n_prefix_parts` of part_o and part_ms: agent `b` attends to its first
 /// `tail_len[b]` tail tokens. k and v are bound at the layer, as in PLAN.md section 4.3.
 pub fn AttnTailPipes.enc_tail(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, tail_len: At) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_tail: not written yet (M3-2)" }
+    e.pipe(p.tail)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, part_o.buf, part_o.off)?
+    e.buf(4, part_ms.buf, part_ms.off)?
+    e.params(5, a.words())?
+    e.buf(6, tail_len.buf, tail_len.off)?
+    e.dispatch([s.kv_heads, s.rows, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
 }
 
 /// out [n, H*D]: query row `i` of q [n, H, D] attends to shared positions 0 to `a.pos0 + i`.
 pub fn AttnTailPipes.enc_prefill(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_prefill: not written yet (M3-2)" }
+    if n == 0 { return }
+    e.pipe(p.prefill)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, a.words())?
+    e.params(5, [n])?
+    e.dispatch([s.kv_heads, n, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
 }
