@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-# Runs a Python script with the pinned packages: bash tests/py.sh SCRIPT ARGS...
-exec uv run --no-project --python 3.13 --with-requirements "$(dirname "$0")/requirements.txt" python "$@"

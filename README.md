@@ -59,7 +59,15 @@ Measured on the same M4 MacBook Air unlocked and cool (AC power):
 Requires macOS 15+ on Apple Silicon and [Blood `0.0.22`](https://github.com/anomalyco/blood) (`export PATH="$HOME/.blood/bin:$PATH"`).
 
 ```sh
-# Type-check, unit tests, lint, and release build
+# 1. Download the exact unmodified HuggingFace GGUF weights
+mkdir -p models
+curl -L -o models/l32-3b-q4_0.gguf \
+  https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_0.gguf
+# Optional 1B model (for the full verification suite):
+curl -L -o models/l32-1b-q4_0.gguf \
+  https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_0.gguf
+
+# 2. Type-check, unit tests, lint, and release build
 blood check
 blood test src
 blood lint
@@ -94,13 +102,20 @@ bash tests/py.sh bench/run_bench.py --rounds 5 --rest 15
 
 ---
 
-## v1 Limits
+## v1 Scope & Contributors Wanted
 
-- Greedy decoding only (no sampling or speculative decoding).
-- Llama architecture only (tested on Llama-3.2-1B and Llama-3.2-3B).
-- Weight types `Q4_0`, `Q4_1`, `Q6_K`, and `F32` (norms/RoPE) only.
-- FP16 KV cache only; up to 16 concurrent agents sharing one prefilled prefix.
-- Apple Silicon Metal only; no HTTP server.
+Today v1 targets **Apple Silicon (Metal)** on Llama-3.2 (`1B` and `3B`, `Q4_0`/`Q4_1`/`Q6_K`, FP16 KV cache, greedy decode, up to 16 concurrent agents sharing one prefix).
+
+The codebase is small and self-contained by design so it is easy to fork and extend. PRs and benchmarks on bigger Apple Silicon machines (M1/M2/M3/M4/M5 Pro, Max, Ultra) are very welcome:
+
+- **More models:** Llama-3.1-8B, Qwen3, Gemma, Mistral.
+- **More backends:** Windows and Linux support (CUDA / Vulkan / CPU).
+- **Inference features:** temperature/top-p sampling, INT8/FP8 KV cache, speculative decoding, and an OpenAI-compatible HTTP server.
+- **Hardware testing:** benchmark reports (`bench/run_bench.py`) on 32 GB–128 GB Macs and M5 Metal 4 tensor ops.
+
+## License
+
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ---
 
