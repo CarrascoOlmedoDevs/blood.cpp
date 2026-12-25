@@ -1,0 +1,21 @@
+Package {
+    name: "bcpp"
+    src: "."
+    entry: "bcpp.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "gguf", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["bc_*"]
+        macos: Link {
+            c_sources: ["metal_bridge.m"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Metal", "Foundation"]
+        }
+    }
+    batches: [
+        Batch { name: "bcpp", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

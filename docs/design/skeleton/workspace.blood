@@ -1,0 +1,4 @@
+Workspace {
+    members: ["src", "gate0"]
+    toolchain: "0.0.22"
+}

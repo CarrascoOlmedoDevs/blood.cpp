@@ -1,0 +1,30 @@
+namespace gate0
+
+priv fn run(path: str) needs { bcpp.GpuSys, std.sys.Stdio } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let file_len: u64 = 0
+    let model = g.map_file(path, mut file_len)?
+    let head: Vec<u8> = Vec.filled(9_000_000, 0u8)
+    model.read(0, mut head)?
+    let info = gguf.inspect(head, file_len)
+    std.sys.Stdio.eprintln("file $file_len tensors ${info.tensor_count} data_offset ${info.data_offset} ok ${info.is_ok()}")
+    if gguf.find_tensor(head, info, "blk.27.ffn_up.weight") is .Some(t) {
+        std.sys.Stdio.eprintln("last ffn_up type ${t.elem_type} dims ${t.dims[0]}x${t.dims[1]} abs ${info.data_offset + t.offset} bytes ${t.byte_len}")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    provide { bcpp.GpuSys } {
+        let ok = try {
+            run(args[0])?
+            true
+        } catch {
+            bcpp.GpuError { message } => {
+                std.sys.Stdio.eprintln("gpu error: $message")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

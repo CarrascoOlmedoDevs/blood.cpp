@@ -1,0 +1,164 @@
+layers 16
+n_embd 2048
+n_ff 8192
+heads 32
+kv_heads 8
+head_dim 64
+n_vocab 128256
+bos 128000
+eos 128009
+rope_base_bits 1223959552
+norm_eps_bits 925353388
+data_offset 7831552
+tensors 147
+type 0 count 34
+type 2 count 110
+type 3 count 2
+type 14 count 1
+tensor rope_freqs.weight 0 32 1 128 7831552
+tensor token_embd.weight 14 2048 128256 1680 7831680
+tensor blk.0.attn_norm.weight 0 2048 1 8192 223301760
+tensor blk.0.ffn_down.weight 3 8192 2048 5120 223309952
+tensor blk.0.ffn_gate.weight 2 2048 8192 1152 233795712
+tensor blk.0.ffn_up.weight 2 2048 8192 1152 243232896
+tensor blk.0.ffn_norm.weight 0 2048 1 8192 252670080
+tensor blk.0.attn_k.weight 2 2048 512 1152 252678272
+tensor blk.0.attn_output.weight 2 2048 2048 1152 253268096
+tensor blk.0.attn_q.weight 2 2048 2048 1152 255627392
+tensor blk.0.attn_v.weight 2 2048 512 1152 257986688
+tensor blk.1.attn_norm.weight 0 2048 1 8192 258576512
+tensor blk.1.ffn_down.weight 3 8192 2048 5120 258584704
+tensor blk.1.ffn_gate.weight 2 2048 8192 1152 269070464
+tensor blk.1.ffn_up.weight 2 2048 8192 1152 278507648
+tensor blk.1.ffn_norm.weight 0 2048 1 8192 287944832
+tensor blk.1.attn_k.weight 2 2048 512 1152 287953024
+tensor blk.1.attn_output.weight 2 2048 2048 1152 288542848
+tensor blk.1.attn_q.weight 2 2048 2048 1152 290902144
+tensor blk.1.attn_v.weight 2 2048 512 1152 293261440
+tensor blk.10.attn_norm.weight 0 2048 1 8192 293851264
+tensor blk.10.ffn_down.weight 2 8192 2048 4608 293859456
+tensor blk.10.ffn_gate.weight 2 2048 8192 1152 303296640
+tensor blk.10.ffn_up.weight 2 2048 8192 1152 312733824
+tensor blk.10.ffn_norm.weight 0 2048 1 8192 322171008
+tensor blk.10.attn_k.weight 2 2048 512 1152 322179200
+tensor blk.10.attn_output.weight 2 2048 2048 1152 322769024
+tensor blk.10.attn_q.weight 2 2048 2048 1152 325128320
+tensor blk.10.attn_v.weight 2 2048 512 1152 327487616
+tensor blk.11.attn_norm.weight 0 2048 1 8192 328077440
+tensor blk.11.ffn_down.weight 2 8192 2048 4608 328085632
+tensor blk.11.ffn_gate.weight 2 2048 8192 1152 337522816
+tensor blk.11.ffn_up.weight 2 2048 8192 1152 346960000
+tensor blk.11.ffn_norm.weight 0 2048 1 8192 356397184
+tensor blk.11.attn_k.weight 2 2048 512 1152 356405376
+tensor blk.11.attn_output.weight 2 2048 2048 1152 356995200
+tensor blk.11.attn_q.weight 2 2048 2048 1152 359354496
+tensor blk.11.attn_v.weight 2 2048 512 1152 361713792
+tensor blk.12.attn_norm.weight 0 2048 1 8192 362303616
+tensor blk.12.ffn_down.weight 2 8192 2048 4608 362311808
+tensor blk.12.ffn_gate.weight 2 2048 8192 1152 371748992
+tensor blk.12.ffn_up.weight 2 2048 8192 1152 381186176
+tensor blk.12.ffn_norm.weight 0 2048 1 8192 390623360
+tensor blk.12.attn_k.weight 2 2048 512 1152 390631552
+tensor blk.12.attn_output.weight 2 2048 2048 1152 391221376
+tensor blk.12.attn_q.weight 2 2048 2048 1152 393580672
+tensor blk.12.attn_v.weight 2 2048 512 1152 395939968
+tensor blk.13.attn_norm.weight 0 2048 1 8192 396529792
+tensor blk.13.ffn_down.weight 2 8192 2048 4608 396537984
+tensor blk.13.ffn_gate.weight 2 2048 8192 1152 405975168
+tensor blk.13.ffn_up.weight 2 2048 8192 1152 415412352
+tensor blk.13.ffn_norm.weight 0 2048 1 8192 424849536
+tensor blk.13.attn_k.weight 2 2048 512 1152 424857728
+tensor blk.13.attn_output.weight 2 2048 2048 1152 425447552
+tensor blk.13.attn_q.weight 2 2048 2048 1152 427806848
+tensor blk.13.attn_v.weight 2 2048 512 1152 430166144
+tensor blk.14.attn_norm.weight 0 2048 1 8192 430755968
+tensor blk.14.ffn_down.weight 2 8192 2048 4608 430764160
+tensor blk.14.ffn_gate.weight 2 2048 8192 1152 440201344
+tensor blk.14.ffn_up.weight 2 2048 8192 1152 449638528
+tensor blk.14.ffn_norm.weight 0 2048 1 8192 459075712
+tensor blk.14.attn_k.weight 2 2048 512 1152 459083904
+tensor blk.14.attn_output.weight 2 2048 2048 1152 459673728
+tensor blk.14.attn_q.weight 2 2048 2048 1152 462033024
+tensor blk.14.attn_v.weight 2 2048 512 1152 464392320
+tensor blk.15.attn_norm.weight 0 2048 1 8192 464982144
+tensor blk.15.ffn_down.weight 2 8192 2048 4608 464990336
+tensor blk.15.ffn_gate.weight 2 2048 8192 1152 474427520
+tensor blk.15.ffn_up.weight 2 2048 8192 1152 483864704
+tensor blk.15.ffn_norm.weight 0 2048 1 8192 493301888
+tensor blk.15.attn_k.weight 2 2048 512 1152 493310080
+tensor blk.15.attn_output.weight 2 2048 2048 1152 493899904
+tensor blk.15.attn_q.weight 2 2048 2048 1152 496259200
+tensor blk.15.attn_v.weight 2 2048 512 1152 498618496
+tensor blk.2.attn_norm.weight 0 2048 1 8192 499208320
+tensor blk.2.ffn_down.weight 2 8192 2048 4608 499216512
+tensor blk.2.ffn_gate.weight 2 2048 8192 1152 508653696
+tensor blk.2.ffn_up.weight 2 2048 8192 1152 518090880
+tensor blk.2.ffn_norm.weight 0 2048 1 8192 527528064
+tensor blk.2.attn_k.weight 2 2048 512 1152 527536256
+tensor blk.2.attn_output.weight 2 2048 2048 1152 528126080
+tensor blk.2.attn_q.weight 2 2048 2048 1152 530485376
+tensor blk.2.attn_v.weight 2 2048 512 1152 532844672
+tensor blk.3.attn_norm.weight 0 2048 1 8192 533434496
+tensor blk.3.ffn_down.weight 2 8192 2048 4608 533442688
+tensor blk.3.ffn_gate.weight 2 2048 8192 1152 542879872
+tensor blk.3.ffn_up.weight 2 2048 8192 1152 552317056
+tensor blk.3.ffn_norm.weight 0 2048 1 8192 561754240
+tensor blk.3.attn_k.weight 2 2048 512 1152 561762432
+tensor blk.3.attn_output.weight 2 2048 2048 1152 562352256
+tensor blk.3.attn_q.weight 2 2048 2048 1152 564711552
+tensor blk.3.attn_v.weight 2 2048 512 1152 567070848
+tensor blk.4.attn_norm.weight 0 2048 1 8192 567660672
+tensor blk.4.ffn_down.weight 2 8192 2048 4608 567668864
+tensor blk.4.ffn_gate.weight 2 2048 8192 1152 577106048
+tensor blk.4.ffn_up.weight 2 2048 8192 1152 586543232
+tensor blk.4.ffn_norm.weight 0 2048 1 8192 595980416
+tensor blk.4.attn_k.weight 2 2048 512 1152 595988608
+tensor blk.4.attn_output.weight 2 2048 2048 1152 596578432
+tensor blk.4.attn_q.weight 2 2048 2048 1152 598937728
+tensor blk.4.attn_v.weight 2 2048 512 1152 601297024
+tensor blk.5.attn_norm.weight 0 2048 1 8192 601886848
+tensor blk.5.ffn_down.weight 2 8192 2048 4608 601895040
+tensor blk.5.ffn_gate.weight 2 2048 8192 1152 611332224
+tensor blk.5.ffn_up.weight 2 2048 8192 1152 620769408
+tensor blk.5.ffn_norm.weight 0 2048 1 8192 630206592
+tensor blk.5.attn_k.weight 2 2048 512 1152 630214784
+tensor blk.5.attn_output.weight 2 2048 2048 1152 630804608
+tensor blk.5.attn_q.weight 2 2048 2048 1152 633163904
+tensor blk.5.attn_v.weight 2 2048 512 1152 635523200
+tensor blk.6.attn_norm.weight 0 2048 1 8192 636113024
+tensor blk.6.ffn_down.weight 2 8192 2048 4608 636121216
+tensor blk.6.ffn_gate.weight 2 2048 8192 1152 645558400
+tensor blk.6.ffn_up.weight 2 2048 8192 1152 654995584
+tensor blk.6.ffn_norm.weight 0 2048 1 8192 664432768
+tensor blk.6.attn_k.weight 2 2048 512 1152 664440960
+tensor blk.6.attn_output.weight 2 2048 2048 1152 665030784
+tensor blk.6.attn_q.weight 2 2048 2048 1152 667390080
+tensor blk.6.attn_v.weight 2 2048 512 1152 669749376
+tensor blk.7.attn_norm.weight 0 2048 1 8192 670339200
+tensor blk.7.ffn_down.weight 2 8192 2048 4608 670347392
+tensor blk.7.ffn_gate.weight 2 2048 8192 1152 679784576
+tensor blk.7.ffn_up.weight 2 2048 8192 1152 689221760
+tensor blk.7.ffn_norm.weight 0 2048 1 8192 698658944
+tensor blk.7.attn_k.weight 2 2048 512 1152 698667136
+tensor blk.7.attn_output.weight 2 2048 2048 1152 699256960
+tensor blk.7.attn_q.weight 2 2048 2048 1152 701616256
+tensor blk.7.attn_v.weight 2 2048 512 1152 703975552
+tensor blk.8.attn_norm.weight 0 2048 1 8192 704565376
+tensor blk.8.ffn_down.weight 2 8192 2048 4608 704573568
+tensor blk.8.ffn_gate.weight 2 2048 8192 1152 714010752
+tensor blk.8.ffn_up.weight 2 2048 8192 1152 723447936
+tensor blk.8.ffn_norm.weight 0 2048 1 8192 732885120
+tensor blk.8.attn_k.weight 2 2048 512 1152 732893312
+tensor blk.8.attn_output.weight 2 2048 2048 1152 733483136
+tensor blk.8.attn_q.weight 2 2048 2048 1152 735842432
+tensor blk.8.attn_v.weight 2 2048 512 1152 738201728
+tensor blk.9.attn_norm.weight 0 2048 1 8192 738791552
+tensor blk.9.ffn_down.weight 2 8192 2048 4608 738799744
+tensor blk.9.ffn_gate.weight 2 2048 8192 1152 748236928
+tensor blk.9.ffn_up.weight 2 2048 8192 1152 757674112
+tensor blk.9.ffn_norm.weight 0 2048 1 8192 767111296
+tensor blk.9.attn_k.weight 2 2048 512 1152 767119488
+tensor blk.9.attn_output.weight 2 2048 2048 1152 767709312
+tensor blk.9.attn_q.weight 2 2048 2048 1152 770068608
+tensor blk.9.attn_v.weight 2 2048 512 1152 772427904
+tensor output_norm.weight 0 2048 1 8192 773017728

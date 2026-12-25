@@ -1,0 +1,24 @@
+# Blood compiler store & build outputs
+.blood/
+build/
+target/
+*.o
+*.a
+*.dylib
+*.metallib
+blood_cpp
+gate0_*
+
+# Large model weights & third-party baseline binaries
+models/
+*.gguf
+bench/baseline/
+bench/probes/
+bench/results/*.tmp
+vendor/
+
+# Python / macOS
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
