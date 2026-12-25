@@ -1,5 +1,16 @@
 # blood.cpp
 
+<p align="center">
+  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v2_38s.mp4">
+    <img src="assets/demo_v2_preview.gif" alt="blood.cpp launch demo (v2, 38s)" width="760">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v2_38s.mp4"><b>Watch with sound (v2, 38s · 1080p60)</b></a> ·
+  <a href="https://github.com/Heman10x-NGU/blood.cpp/releases/download/v0.1.0/blood_cpp_launch_demo_v1_31s.mp4">Alternative cut (v1, 31.5s · 1080p60)</a>
+</p>
+
 A native LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood) and Apple Metal for Apple Silicon (M4, 16 GB unified memory), built to run up to **16 concurrent local agents sharing one long prompt** by reading the shared KV cache **once per step** instead of once per agent.
 
 - **Single self-contained binary:** **491 KB** (`502,614` bytes) with all Metal shaders embedded, vs **21.3 MB** (`22,345,648` bytes) for `llama-batched-bench` + its linked `@rpath` dylibs (**44.5× smaller**; smaller feature set).
@@ -116,12 +127,3 @@ The codebase is small and self-contained by design so it is easy to fork and ext
 ## License
 
 MIT — see [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md).
-
----
-
-## Credits
-
-- **Hydragen** ([arXiv:2402.05099](https://arxiv.org/abs/2402.05099)) and **ChunkAttention** ([arXiv:2402.15220](https://arxiv.org/abs/2402.15220)) for the shared-prefix attention formulation.
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (`b13707`) for the Metal reference kernels studied and the baseline harness.
-- **[0xZKnw/blood-metal](https://github.com/0xZKnw/blood-metal)** (MIT) for the Objective-C Metal bridge design (`src/metal_bridge.m`; see [THIRD_PARTY.md](THIRD_PARTY.md)).
-- **[anomalyco/blood](https://github.com/anomalyco/blood)** (`v0.0.22`) and its `gguf` package.
