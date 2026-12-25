@@ -1,7 +1,7 @@
 /// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full; `blood_cpp info MODEL` prints the model config;
 /// `blood_cpp tokenize MODEL FILE` prints the token IDs of a text file;
 /// `blood_cpp generate MODEL --file PROMPT -n N [--ignore-eos] [--json]` runs greedy decoding;
-/// `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [--ignore-eos] [--json] [--demo]` runs 1 to 8 agents on one shared prefix;
+/// `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [--ignore-eos] [--json] [--demo]` runs 1 to 16 agents on one shared prefix;
 /// `--demo` shows them live, one pane each.
 namespace bcpp
 

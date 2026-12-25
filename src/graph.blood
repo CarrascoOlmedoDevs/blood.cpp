@@ -22,7 +22,7 @@ pub struct Graph {
     priv token_embd: TensorRef
     priv output_norm: TensorRef
     priv output: TensorRef
-    /// Rows of the decode kernels: 1, or 8 when `max_agents > 1`.
+    /// Rows of the decode kernels: 1, 8 (2..8 agents), or 16 (9..16 agents).
     priv rows: u32
     /// Capacities as allocated: at least 1.
     priv cap_p: u32
@@ -82,8 +82,8 @@ priv fn bytes_f32(b: [u8]) -> Vec<f32> {
 
 pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
-    if max_agents == 0 || max_agents > 8 { fail GpuError { message: "max_agents must be 1 to 8, got $max_agents" } }
-    let rows = if max_agents > 1 { 8u32 } else { 1u32 }
+    if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
+    let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
     let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
     let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
     let s = Shape { rows: rows, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }

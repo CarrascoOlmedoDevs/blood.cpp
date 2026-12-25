@@ -28,15 +28,17 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         _ => fail GpuError { message: "unsupported weight type ${t.ggml_type}" }
     }
     if n_rows != p.rows { fail GpuError { message: "matmul built for ${p.rows} rows, got $n_rows" } }
-    if t.n_in % MM_IN != 0 || t.n_out % MM_OUT != 0 {
+    let out_tile = if n_rows == 16 { 32u32 } else { MM_OUT }
+    if t.n_in % MM_IN != 0 || t.n_out % out_tile != 0 {
         fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" }
     }
-    // Threads per threadgroup: 32 per simdgroup, and the simdgroup counts of `matmul_dec.metal`.
-    let threads = if n_rows == 1 { 128u32 } else if t.ggml_type == 14 { 256u32 } else { 512u32 }
+    // Threads and grid dimensions match `matmul_dec.metal` (r16 uses 32 output cols/TG, S=8 -> 256 threads).
+    let threads = if n_rows == 1 { 128u32 } else if n_rows == 16 || t.ggml_type == 14 { 256u32 } else { 512u32 }
+    let gx = t.n_out / out_tile
     e.pipe(pipe)?
     e.buf(0, w, t.off)?
     e.buf(1, x.buf, x.off)?
     e.buf(2, y.buf, y.off)?
     e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
-    e.dispatch([t.n_out / MM_OUT, 1u32, 1u32], [threads, 1u32, 1u32])?
+    e.dispatch([gx, 1u32, 1u32], [threads, 1u32, 1u32])?
 }

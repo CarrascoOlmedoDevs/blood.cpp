@@ -89,12 +89,30 @@ test "Agents.open rejects empty and too many suffixes" {
         let none: Vec<Vec<u32>> = []
         let a = try { let _x = Agents.open(g, m, france_ids(), none, 4, true)?; "none" } catch { GpuError { message } => message }
         assert a != "none"
-        let nine: Vec<Vec<u32>> = []
-        for _i in 0u32..9 { nine.push([12366u32]) }
-        let b = try { let _x = Agents.open(g, m, france_ids(), nine, 4, true)?; "none" } catch { GpuError { message } => message }
+        let seventeen: Vec<Vec<u32>> = []
+        for _i in 0u32..17 { seventeen.push([12366u32]) }
+        let b = try { let _x = Agents.open(g, m, france_ids(), seventeen, 4, true)?; "none" } catch { GpuError { message } => message }
         assert b != "none"
         let empty: Vec<u32> = []
         let c = try { let _x = Agents.open(g, m, france_ids(), [empty], 4, true)?; "none" } catch { GpuError { message } => message }
         assert c != "none"
+    }
+}
+
+test "sixteen agents on 1B match single-agent runs" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, SM1)?
+        let s0: Vec<u32> = [12366u32]
+        let s1: Vec<u32> = [264u32, 3363, 304]
+        let sufs: Vec<Vec<u32>> = []
+        for i in 0u32..16 { sufs.push(if i % 2 == 0 { s0.clone() } else { s1.clone() }) }
+        let all16 = run_agents(g, m, sufs, 6)?
+        let one0 = run_agents(g, m, [s0], 6)?
+        let one1 = run_agents(g, m, [s1], 6)?
+        for i in 0u64..16 {
+            let want = if i % 2 == 0 { one0.generated[0] } else { one1.generated[0] }
+            assert all16.generated[i] == want
+        }
     }
 }

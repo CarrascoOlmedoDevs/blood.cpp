@@ -8,7 +8,9 @@ pub const PREFIX_CHUNK: u32 = 512
 pub struct AttnPipes { priv prefix: Pipe, priv merge: Pipe }
 
 pub fn AttnPipes.open(g: Gpu, s: Shape) -> AttnPipes needs { GpuSys } fails { GpuError } {
-    let name = "attn_prefix_b${s.rows}_r${s.heads / s.kv_heads}_d${s.head_dim}"
+    // For B=16, dispatch two 8-agent slices along grid.x using the zero-spill B=8 kernel (L2-shared KV).
+    let br = if s.rows == 16 { 8u32 } else { s.rows }
+    let name = "attn_prefix_b${br}_r${s.heads / s.kv_heads}_d${s.head_dim}"
     AttnPipes { prefix: g.pipeline(name, s.consts())?, merge: g.pipeline("attn_merge", s.consts())? }
 }
 
@@ -22,7 +24,10 @@ pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At
     e.buf(3, part_o.buf, part_o.off)?
     e.buf(4, part_ms.buf, part_ms.off)?
     e.params(5, a.words())?
-    e.dispatch([s.kv_heads, a.n_prefix_parts, 1u32], [s.head_dim, 1u32, 1u32])?
+    // Schedule the 2 8-agent halves on grid.x when B=16 so both halves hit the exact same 512-token
+    // KV chunk simultaneously in M4's L2 cache!
+    let gx = if s.rows == 16 { 2u32 } else { 1u32 }
+    e.dispatch([gx, s.kv_heads, a.n_prefix_parts], [s.head_dim, 1u32, 1u32])?
 }
 
 pub fn AttnPipes.enc_merge(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, part_o: At, part_ms: At, out: At) needs { GpuSys } fails { GpuError } {

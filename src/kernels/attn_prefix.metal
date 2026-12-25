@@ -49,7 +49,7 @@ kernel void attn_prefix(
     device float *part_o [[buffer(3)]],
     device float2 *part_ms [[buffer(4)]],
     constant AttnParams &p [[buffer(5)]],
-    uint2 tg [[threadgroup_position_in_grid]],
+    uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -66,13 +66,14 @@ kernel void attn_prefix(
     threadgroup float sg_top[SG][M], sg_m[SG][M], sg_z[SG][M];
     threadgroup float pad[DIRECT ? 1 : MT * ATTN_TILE * D]; // zero-padded q, then the output
 
-    const uint g = tg.x;
-    const uint start = tg.y * FC_CHUNK;
+    const uint g = tg.y;
+    const uint start = tg.z * FC_CHUNK;
     const uint n = start < p.prefix_len ? min(FC_CHUNK, p.prefix_len - start) : 0;
     const uint agent_step = FC_HEADS * D;
-    q += g * R * D;
-    part_o += (tg.y * B * FC_HEADS + g * R) * D;
-    part_ms += tg.y * B * FC_HEADS + g * R;
+    const uint a0 = tg.x * B;
+    q += (a0 * FC_HEADS + g * R) * D;
+    part_o += ((tg.z * FC_ROWS + a0) * FC_HEADS + g * R) * D;
+    part_ms += (tg.z * FC_ROWS + a0) * FC_HEADS + g * R;
     // Row r is agent r % B and query head r / B of this KV head.
     #define ATTN_ROW(r) (((r) % B) * FC_HEADS + (r) / B)
 
@@ -210,7 +211,7 @@ kernel void attn_prefix(
 #define ATTN_PREFIX(B, R, D) \
     template [[host_name("attn_prefix_b" #B "_r" #R "_d" #D)]] \
     kernel void attn_prefix<B, R, D>(const device float *, const device half *, const device half *, \
-        device float *, device float2 *, constant AttnParams &, uint2, uint, uint, uint);
+        device float *, device float2 *, constant AttnParams &, uint3, uint, uint, uint);
 ATTN_PREFIX(1, 3, 64)
 ATTN_PREFIX(1, 3, 128)
 ATTN_PREFIX(1, 4, 64)

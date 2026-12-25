@@ -100,6 +100,57 @@ struct MmQ4 {
         }
     }
 
+    // Single-pass 16-row decode with MM_OUT16=32 (4 output tiles/TG, S=8 -> 256 threads, 4x fewer
+    // X loads than MM_OUT=8, 2x fewer than MM_OUT=16, reads every weight block ONCE for all 16 rows!).
+    static void r16_t4(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint k0, uint k1, uint2 pos, thread float2 *acc0, thread float2 *acc1) {
+        const MmX8 xt0(x, n_in, pos);
+        const MmX8 xt1(x + 8 * n_in, n_in, pos);
+        const uint tile_bytes = 8 * row_bytes;
+        const device uchar *row = w + pos.x * row_bytes + k0 / 32 * BLOCK;
+        for (uint k = k0; k < k1; k += 32, row += BLOCK) {
+            float2 xv0[4], xv1[4];
+            xt0.load(k, xv0);
+            xt0.load(k + 16, xv0 + 2);
+            xt1.load(k, xv1);
+            xt1.load(k + 16, xv1 + 2);
+            simdgroup_float8x8 sx0, sx1;
+            if (HAS_MIN) {
+                const simdgroup_half8x8 ones = make_filled_simdgroup_matrix<half, 8, 8>(1.0h);
+                simdgroup_multiply(sx0, ones, mm_tile<float>(xv0[0] + xv0[1] + xv0[2] + xv0[3]));
+                simdgroup_multiply(sx1, ones, mm_tile<float>(xv1[0] + xv1[1] + xv1[2] + xv1[3]));
+            }
+            uint q[4];
+            float d[4], m[4];
+            for (uint f = 0; f < 4; f++) {
+                const device uchar *b = row + f * tile_bytes;
+                q[f] = mm_u32(b + HEAD + 4 * pos.y);
+                d[f] = mm_half(b);
+                if (HAS_MIN) m[f] = mm_half(b + 2);
+            }
+            for (uint f = 0; f < 4; f++) {
+                const uint v = q[f];
+                const simdgroup_half8x8 w0 = mm_tile<half>(mm_code4(v << 6, BIAS));
+                const simdgroup_half8x8 w1 = mm_tile<half>(mm_code4(v >> 2, BIAS));
+                const simdgroup_half8x8 w2 = mm_tile<half>(mm_code4(v << 2, BIAS));
+                const simdgroup_half8x8 w3 = mm_tile<half>(mm_code4(v >> 6, BIAS));
+                simdgroup_float8x8 s0, s1;
+                simdgroup_multiply(s0, w0, mm_tile<float>(xv0[0]));
+                simdgroup_multiply_accumulate(s0, w1, mm_tile<float>(xv0[1]), s0);
+                simdgroup_multiply_accumulate(s0, w2, mm_tile<float>(xv0[2]), s0);
+                simdgroup_multiply_accumulate(s0, w3, mm_tile<float>(xv0[3]), s0);
+                acc0[f] += d[f] * mm_part(s0);
+                if (HAS_MIN) acc0[f] += m[f] * mm_part(sx0);
+
+                simdgroup_multiply(s1, w0, mm_tile<float>(xv1[0]));
+                simdgroup_multiply_accumulate(s1, w1, mm_tile<float>(xv1[1]), s1);
+                simdgroup_multiply_accumulate(s1, w2, mm_tile<float>(xv1[2]), s1);
+                simdgroup_multiply_accumulate(s1, w3, mm_tile<float>(xv1[3]), s1);
+                acc1[f] += d[f] * mm_part(s1);
+                if (HAS_MIN) acc1[f] += m[f] * mm_part(sx1);
+            }
+        }
+    }
+
     // One row. A simdgroup covers 8 blocks per pass, and a lane owns 4 code bytes.
     static void r1(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint lane, thread float *acc) {
         const uint i = lane % 4;
@@ -148,6 +199,44 @@ struct MmQ6 {
         }
     }
 
+    static void r16_t4(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint k0, uint k1, uint2 pos, thread float2 *acc0, thread float2 *acc1) {
+        const MmX8 xt0(x, n_in, pos);
+        const MmX8 xt1(x + 8 * n_in, n_in, pos);
+        for (uint k = k0; k < k1; k += 128) {
+            const uint h = k / 128 % 2;
+            for (uint g = 0; g < 2; g++) {
+                float2 xv0[4][2], xv1[4][2];
+                for (uint s = 0; s < 4; s++) {
+                    xt0.load(k + 32 * s + 16 * g, xv0[s]);
+                    xt1.load(k + 32 * s + 16 * g, xv1[s]);
+                }
+                for (uint f = 0; f < 4; f++) {
+                    const device uchar *b = w + (f * 8 + pos.x) * row_bytes + k / 256 * BLOCK;
+                    const device uchar *lo = b + 64 * h + 16 * g + 4 * pos.y;
+                    const uint4 v = mm_codes6(mm_u32(lo), mm_u32(lo + 32), mm_u32(b + 128 + 32 * h + 16 * g + 4 * pos.y));
+                    const device char *scale = (const device char *)(b + 192 + 8 * h + g);
+                    float2 sum0 = 0.0f, sum1 = 0.0f;
+                    for (uint s = 0; s < 4; s++) {
+                        const simdgroup_half8x8 w0 = mm_tile<half>(mm_code6(v[s] << 4));
+                        const simdgroup_half8x8 w1 = mm_tile<half>(mm_code6(v[s] >> 4));
+                        const float sc = float(scale[2 * s]);
+                        simdgroup_float8x8 t0, t1;
+                        simdgroup_multiply(t0, w0, mm_tile<float>(xv0[s][0]));
+                        simdgroup_multiply_accumulate(t0, w1, mm_tile<float>(xv0[s][1]), t0);
+                        sum0 += sc * mm_part(t0);
+
+                        simdgroup_multiply(t1, w0, mm_tile<float>(xv1[s][0]));
+                        simdgroup_multiply_accumulate(t1, w1, mm_tile<float>(xv1[s][1]), t1);
+                        sum1 += sc * mm_part(t1);
+                    }
+                    const float df = mm_half(b + 208);
+                    acc0[f] += df * sum0;
+                    acc1[f] += df * sum1;
+                }
+            }
+        }
+    }
+
     // One row. A simdgroup covers 2 blocks per pass, and a lane owns 16 weights of one block.
     static void r1(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint lane, thread float *acc) {
         const uint i = lane % 4, g = lane / 4 % 2, h = lane / 8 % 2;
@@ -180,15 +269,18 @@ kernel void mul_mm_dec_r8(
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint S = Q::SG8;
-    threadgroup half order[64];
-    threadgroup float2 part[S][MM_TILES][32];
+    threadgroup union {
+        half order[64];
+        float2 part[S][MM_TILES][32];
+    } smem;
 
     // Which two elements of a tile a lane holds is not specified and differs between GPUs, so
     // ask: load a tile whose elements are their own index. The two are neighbors in a row.
-    if (tid < 64) order[tid] = half(tid);
+    if (tid < 64) smem.order[tid] = half(tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_half8x8 t;
-    simdgroup_load(t, order, 8);
+    simdgroup_load(t, smem.order, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint e = uint(reinterpret_cast<thread half2 &>(t.thread_elements()).x);
     const uint2 pos(e / 8, e % 8 / 2);
 
@@ -196,11 +288,11 @@ kernel void mul_mm_dec_r8(
     const uint span = p.n_in / S;
     Q::r8(w + tg * MM_OUT * p.row_bytes, p.row_bytes, x, p.n_in, sg * span, (sg + 1) * span, pos, acc);
 
-    for (uint f = 0; f < MM_TILES; f++) part[sg][f][lane] = acc[f];
+    for (uint f = 0; f < MM_TILES; f++) smem.part[sg][f][lane] = acc[f];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg >= MM_TILES) return;
     float2 sum = 0.0f;
-    for (uint s = 0; s < S; s++) sum += part[s][sg][lane];
+    for (uint s = 0; s < S; s++) sum += smem.part[s][sg][lane];
     device float *out = y + 2 * pos.y * p.n_out + tg * MM_OUT + sg * 8 + pos.x;
     out[0] = sum.x;
     out[p.n_out] = sum.y;
@@ -226,7 +318,56 @@ kernel void mul_mm_dec_r1(
     }
 }
 
+// 16-row single-pass decode (MM_OUT=32, 4 output tiles/TG, S=8 -> 256 threads, 16 KB part SMEM).
+template <typename Q>
+[[max_total_threads_per_threadgroup(8 * 32)]]
+kernel void mul_mm_dec_r16(
+    const device uchar *w [[buffer(0)]],
+    const device float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant MmParams &p [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint S = 8;
+    threadgroup union {
+        half order[64];
+        float2 part[S][2][4][32];
+    } smem;
+
+    if (tid < 64) smem.order[tid] = half(tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_half8x8 t;
+    simdgroup_load(t, smem.order, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint e = uint(reinterpret_cast<thread half2 &>(t.thread_elements()).x);
+    const uint2 pos(e / 8, e % 8 / 2);
+
+    float2 acc0[4] = {};
+    float2 acc1[4] = {};
+    const uint span = p.n_in / S;
+    Q::r16_t4(w + ulong(tg) * 32 * p.row_bytes, p.row_bytes, x, p.n_in, sg * span, (sg + 1) * span, pos, acc0, acc1);
+
+    for (uint f = 0; f < 4; f++) {
+        smem.part[sg][0][f][lane] = acc0[f];
+        smem.part[sg][1][f][lane] = acc1[f];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // All 8 simdgroups reduce the 2 x 4 = 8 output tiles!
+    const uint b = sg / 4, f = sg & 3;
+    float2 sum = 0.0f;
+    for (uint s = 0; s < S; s++) sum += smem.part[s][b][f][lane];
+    device float *out = y + ulong(8 * b + 2 * pos.y) * p.n_out + tg * 32 + f * 8 + pos.x;
+    out[0] = sum.x;
+    out[p.n_out] = sum.y;
+}
+
 #define MM_DEC(NAME, Q)                                                                         \
+    template [[host_name("mul_mm_dec_" NAME "_r16")]] kernel void mul_mm_dec_r16<Q>(            \
+        const device uchar *, const device float *, device float *, constant MmParams &,        \
+        uint, uint, uint, uint);                                                                \
     template [[host_name("mul_mm_dec_" NAME "_r8")]] kernel void mul_mm_dec_r8<Q>(              \
         const device uchar *, const device float *, device float *, constant MmParams &,        \
         uint, uint, uint, uint);                                                                \

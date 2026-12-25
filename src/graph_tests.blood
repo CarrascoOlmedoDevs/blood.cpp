@@ -33,7 +33,7 @@ test "Graph.open sizes rows and rejects bad agent counts" {
         assert one.prefix_len == 0 && one.max_agents == 1 && one.max_tail == 8
         let eight = Graph.open(g, m, 16, 8, 8)?
         assert eight.max_agents == 8
-        let bad = try { let _x = Graph.open(g, m, 16, 8, 9)?; "none" } catch { GpuError { message } => message }
+        let bad = try { let _x = Graph.open(g, m, 16, 8, 17)?; "none" } catch { GpuError { message } => message }
         assert bad != "none"
     }
 }

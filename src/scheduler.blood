@@ -42,7 +42,7 @@ pub fn parse_suffixes_json(text: str) -> Vec<str> fails { GpuError } {
 /// Each `suffixes[a]` has no BOS and at least one token.
 pub fn Agents.open(g: Gpu, m: Model, prefix_ids: [u32], suffixes: Vec<Vec<u32>>, max_tokens: u32, ignore_eos: bool) -> Agents needs { GpuSys } fails { GpuError } {
     let n = suffixes.len()
-    if n == 0 || n > 8 { fail GpuError { message: "agents takes 1 to 8 suffixes, got $n" } }
+    if n == 0 || n > 16 { fail GpuError { message: "agents takes 1 to 16 suffixes, got $n" } }
     if prefix_ids.len() == 0 { fail GpuError { message: "the shared prefix is empty" } }
     let longest: u32 = 0
     for a in 0u64..n {
