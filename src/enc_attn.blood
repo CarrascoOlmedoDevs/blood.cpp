@@ -1,17 +1,20 @@
 /// Encoders for the shared-prefix attention kernels.
 namespace bcpp
 
-/// Prefix tokens per partial result. The coder of `attn_prefix` picks this value.
-pub const PREFIX_CHUNK: u32 = 256
+/// Prefix tokens per partial result. 512 is the fastest of 128, 256, 512, and 1024 at 3,072 tokens.
+pub const PREFIX_CHUNK: u32 = 512
 
 @derive(Copy)
 pub struct AttnPipes { priv prefix: Pipe, priv merge: Pipe }
 
 pub fn AttnPipes.open(g: Gpu, s: Shape) -> AttnPipes needs { GpuSys } fails { GpuError } {
-    AttnPipes { prefix: g.pipeline("attn_prefix", s.consts())?, merge: g.pipeline("attn_merge", s.consts())? }
+    let name = "attn_prefix_b${s.rows}_r${s.heads / s.kv_heads}_d${s.head_dim}"
+    AttnPipes { prefix: g.pipeline(name, s.consts())?, merge: g.pipeline("attn_merge", s.consts())? }
 }
 
 pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At) needs { GpuSys } fails { GpuError } {
+    // An empty prefix has no parts to compute.
+    if a.n_prefix_parts == 0 { return }
     e.pipe(p.prefix)?
     e.buf(0, q.buf, q.off)?
     e.buf(1, k.buf, k.off)?
@@ -19,7 +22,7 @@ pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At
     e.buf(3, part_o.buf, part_o.off)?
     e.buf(4, part_ms.buf, part_ms.off)?
     e.params(5, a.words())?
-    e.dispatch([s.kv_heads, a.n_prefix_parts, 1u32], [32u32, 1u32, 1u32])?
+    e.dispatch([s.kv_heads, a.n_prefix_parts, 1u32], [s.head_dim, 1u32, 1u32])?
 }
 
 pub fn AttnPipes.enc_merge(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, part_o: At, part_ms: At, out: At) needs { GpuSys } fails { GpuError } {
@@ -28,5 +31,5 @@ pub fn AttnPipes.enc_merge(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, part_o
     e.buf(1, part_ms.buf, part_ms.off)?
     e.buf(2, out.buf, out.off)?
     e.params(3, a.words())?
-    e.dispatch([s.rows * s.heads, 1u32, 1u32], [s.head_dim, 1u32, 1u32])?
+    e.dispatch([s.rows * s.heads, 1u32, 1u32], [s.head_dim / 4, 1u32, 1u32])?
 }
