@@ -1,0 +1,77 @@
+namespace bcpp
+
+priv const GM1: str = "models/l32-1b-q4_0.gguf"
+
+/// "The capital of France is" on 1B, BOS first.
+priv fn france() -> Vec<u32> { [128000u32, 791, 6864, 315, 9822, 374] }
+
+priv fn all_finite(v: [f32]) -> bool {
+    for x in v { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+/// Greedy tokens after `ids`, `n` steps, the way `generate` runs them.
+priv fn greedy(g: Gpu, m: Model, ids: [u32], n: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let np = ids.len()
+    let gr = Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)?
+    gr.prefill(ids[0..np - 1])?
+    let out: Vec<u32> = []
+    let cur = ids[np - 1]
+    for s in 0u32..n {
+        let t = gr.decode_step_ex([cur], [(np - 1).to_u32() + s], [s + 1], 1, true)?
+        out.push(t[0])
+        cur = t[0]
+    }
+    out
+}
+
+test "Graph.open sizes rows and rejects bad agent counts" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let one = Graph.open(g, m, 16, 8, 1)?
+        assert one.prefix_len == 0 && one.max_agents == 1 && one.max_tail == 8
+        let eight = Graph.open(g, m, 16, 8, 8)?
+        assert eight.max_agents == 8
+        let bad = try { let _x = Graph.open(g, m, 16, 8, 9)?; "none" } catch { GpuError { message } => message }
+        assert bad != "none"
+    }
+}
+
+test "debug_forward on 1B gives finite outputs of the right size" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let gr = Graph.open(g, m, ids.len().to_u32(), 8, 1)?
+        let d = gr.debug_forward(ids)?
+        assert d.layer0.len() == ids.len() * 2048
+        assert d.logits.len() == 128256
+        assert all_finite(d.layer0) && all_finite(d.logits)
+        assert gr.prefix_len == 5
+    }
+}
+
+test "greedy decoding on 1B is deterministic and matches the decode argmax" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let a = greedy(g, m, ids, 8)?
+        let b = greedy(g, m, ids, 8)?
+        assert a.len() == 8 && a == b
+        // " Paris" is the reference argmax for this prompt (tests/check_logits.py).
+        assert a[0] == 12366
+        for t in a { assert !is_eog(t) }
+    }
+}
+
+test "decode_step rejects an empty tail" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let gr = Graph.open(g, m, 4, 4, 1)?
+        let r = try { let _x = gr.decode_step([128000u32], [0u32], [0u32], 1)?; "none" } catch { GpuError { message } => message }
+        assert r != "none"
+    }
+}
