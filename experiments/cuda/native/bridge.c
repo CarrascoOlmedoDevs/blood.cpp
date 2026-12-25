@@ -11,9 +11,9 @@
 #define CHECK(expr) do { CUresult rc=(expr); if(rc){const char *why=0;cuGetErrorString(rc,&why);fprintf(stderr,"CUDA line %d: %s\n",__LINE__,why?why:"unknown");exit(2);} } while(0)
 typedef CUdeviceptr Ptr;
 static Ptr weights,cache,buf[12];
-static CUfunction tensor,grouped,embed,rms,mm,gate,rope,attend;
+static CUfunction greedy,vocab8,tensor,grouped,embed,rms,mm,gate,rope,attend;
 static int B,capacity,reuse=1;
-static int tensor_decode,tensor_prompt,parallel,decoding,graph_mode,step;
+static int fast_output,tensor_decode,tensor_prompt,parallel,decoding,graph_mode,step;
 static CUstream stream;
 static CUgraph graph;
 static CUgraphExec replay;
@@ -23,6 +23,7 @@ static int enabled(const char *key){
     return v && !strcmp(v,"1");
 }
 int nd_chunk(void){
+    fast_output=enabled("BF_OUTPUT");
     tensor_decode=enabled("BF_TENSOR");
     tensor_prompt=enabled("BF_TENSOR_PP");
     parallel=enabled("BF_PREFILL");
@@ -63,7 +64,7 @@ int nd_open(const unsigned char *path,uint64_t len,int slots){
     CHECK(cuDevicePrimaryCtxRetain(&ctx,dev));
     CHECK(cuCtxSetCurrent(ctx));
     CHECK(cuModuleLoadData(&mod,ptx));
-    FN(tensor); FN(grouped); FN(embed); FN(rms); FN(mm); FN(gate); FN(rope); FN(attend);
+    FN(greedy); FN(vocab8); FN(tensor); FN(grouped); FN(embed); FN(rms); FN(mm); FN(gate); FN(rope); FN(attend);
     capacity=slots;
     CHECK(cuMemAlloc(&weights,size));
     CHECK(cuMemcpyHtoD(weights,bytes,size));
@@ -100,6 +101,10 @@ void nd_norm(int weight){
 void nd_mm(int weight,int src,int dst,int n,int rows,int add){
     if(replay)return;
     Ptr w=weights+offset[weight];
+    if(fast_output&&rows==32000&&B%8==0){
+        RUN(vocab8,4000,B/8,256,&w,&buf[src],&buf[dst]);
+        return;
+    }
     if(B%8==0&&reuse&&rows!=32000&&(decoding?tensor_decode:tensor_prompt)){
         RUN(tensor,rows/16,B/8,128,&w,&buf[src],&buf[dst],&n,&rows,&add);
         return;
@@ -121,7 +126,9 @@ void nd_attn(int layer,int p,int t,int group){
     RUN(attend,B/group,4,256*group,&buf[2],&kv,&buf[5],&p,&t,&B,&causal,&buf[11]);
 }
 static float logits[16*32000];
+static int selected[16];
 void nd_read(void){
+    if(fast_output&&!replay)RUN(greedy,B,1,256,&buf[10],&buf[9]);
     if(graph_mode){
         if(!replay){
             CHECK(cuStreamEndCapture(stream,&graph));
@@ -130,9 +137,11 @@ void nd_read(void){
         CHECK(cuGraphLaunch(replay,stream));
         CHECK(cuStreamSynchronize(stream));
     }
+    if(fast_output){CHECK(cuMemcpyDtoH(selected,buf[9],B*4));return;}
     CHECK(cuMemcpyDtoH(logits,buf[10],B*32000*4));
 }
 int nd_best(int i){
+    if(fast_output){if(selected[i]<0)exit(6);return selected[i];}
     float *a=logits+32000*i;
     int id=0;
     for(int j=0;j<32000;j++){
