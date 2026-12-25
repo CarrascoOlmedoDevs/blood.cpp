@@ -11,9 +11,10 @@
 #define CHECK(expr) do { CUresult rc=(expr); if(rc){const char *why=0;cuGetErrorString(rc,&why);fprintf(stderr,"CUDA line %d: %s\n",__LINE__,why?why:"unknown");exit(2);} } while(0)
 typedef CUdeviceptr Ptr;
 static Ptr weights,cache,buf[12];
-static CUfunction embed,rms,mm,gate,rope,attend;
-static int B,capacity;
-static CUevent start,stop;
+static CUfunction grouped,embed,rms,mm,gate,rope,attend;
+static int B,capacity,reuse;
+static LARGE_INTEGER clock_start,frequency;
+
 static CUmodule mod;
 #define FN(f) CHECK(cuModuleGetFunction(&f,mod,#f))
 #define RUN(f,gx,gy,threads,...) do { void *args[]={__VA_ARGS__}; CHECK(cuLaunchKernel(f,gx,gy,1,threads,1,1,0,0,args,0)); } while(0)
@@ -36,14 +37,14 @@ int nd_open(const unsigned char *path,uint64_t len,int slots){
     CHECK(cuDevicePrimaryCtxRetain(&ctx,dev));
     CHECK(cuCtxSetCurrent(ctx));
     CHECK(cuModuleLoadData(&mod,ptx));
-    FN(embed); FN(rms); FN(mm); FN(gate); FN(rope); FN(attend);
+    FN(grouped); FN(embed); FN(rms); FN(mm); FN(gate); FN(rope); FN(attend);
     capacity=slots;
     CHECK(cuMemAlloc(&weights,size));
     CHECK(cuMemcpyHtoD(weights,bytes,size));
     free(bytes);
     CHECK(cuMemAlloc(&cache,22ull*slots*1024));
     for(int i=0;i<12;i++) CHECK(cuMemAlloc(&buf[i],16*(i==10?32000:5632)*4));
-    CHECK(cuEventCreate(&start,0)); CHECK(cuEventCreate(&stop,0));
+
     return 0;
 }
 static int ids[16];
@@ -64,6 +65,7 @@ void nd_norm(int weight){
 }
 void nd_mm(int weight,int src,int dst,int n,int rows,int add){
     Ptr w=weights+offset[weight];
+    if(B>=8&&reuse&&rows!=32000){RUN(grouped,rows/8,B/8,256,&w,&buf[src],&buf[dst],&n,&rows,&add);return;}
     RUN(mm,rows/8,B,256,&w,&buf[src],&buf[dst],&n,&rows,&add);
 }
 void nd_gate(void){
@@ -89,9 +91,10 @@ int nd_best(int i){
     }
     return id;
 }
-void nd_start(void){CHECK(cuEventRecord(start,0));}
+void nd_start(int opt){reuse=opt; CHECK(cuCtxSynchronize()); QueryPerformanceFrequency(&frequency); QueryPerformanceCounter(&clock_start);}
 void nd_end(void){
-    CHECK(cuEventRecord(stop,0)); CHECK(cuEventSynchronize(stop));
-    float ms; CHECK(cuEventElapsedTime(&ms,start,stop));
-    printf("elapsed_ms %.6f\n",ms);
+    LARGE_INTEGER end;
+    CHECK(cuCtxSynchronize());
+    QueryPerformanceCounter(&end);
+    printf("elapsed_ms %.6f\n",1000.0*(end.QuadPart-clock_start.QuadPart)/frequency.QuadPart);
 }

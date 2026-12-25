@@ -10,7 +10,7 @@ priv extern service Device {
     priv fn attn(layer: u32, prefix: u32, tail: u32, group: u32) = "nd_attn";
     priv fn read() = "nd_read";
     priv fn best(i: u32) -> u32 = "nd_best";
-    priv fn start() = "nd_start";
+    priv fn start(opt: u32) = "nd_start";
     priv fn end() = "nd_end";
 }
 
@@ -44,8 +44,8 @@ priv fn run(a: Vec<str>) -> u8 needs { Device, std.sys.Stdio } {
     let group=number(a[3])
     if b!=1 && b!=8 && b!=16 { return 2 }
     if n<1 || n>2048 || (group!=1 && group!=2 && group!=4) || group>b { return 3 }
-    let p=(a.len()-5).to_u32()
-    if p+n>2048 || (a[4]!="same" && a[4]!="split") { return 4 }
+    let p=(a.len()-6).to_u32()
+    if p+n>2048 || (a[4]!="same" && a[4]!="split" && a[4]!="baseline") { return 4 }
     for i in 5u64..a.len() { if number(a[i])>=32000 { return 5 } }
     let rc=Device.open(a[0],p+n*b)
     if rc!=0 { std.sys.Stdio.eprintln("GGUF open failed $rc"); return 6 }
@@ -55,11 +55,12 @@ priv fn run(a: Vec<str>) -> u8 needs { Device, std.sys.Stdio } {
     }
     let seed=number(a[a.len()-1])
     for i in 0u32..b {
-        Device.token(i,if a[4]=="split" { (seed+i)%32000 } else { seed })
+        Device.token(i,if a[4]!="same" { (seed+i)%32000 } else { seed })
     }
     let lines: str=""
-    Device.start()
+    Device.start(if a[4]=="baseline" { 0u32 } else { 1u32 })
     for step in 0u32..n {
+        if step==4 { Device.start(if a[4]=="baseline" { 0u32 } else { 1u32 }) }
         forward(b,p,step+1,group)
         Device.norm(1)
         Device.mm(2,1,10,2048,32000,0)
