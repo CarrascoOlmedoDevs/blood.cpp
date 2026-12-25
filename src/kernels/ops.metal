@@ -19,16 +19,23 @@ kernel void embed_q6_K(device const uint *token [[buffer(0)]], device const ucha
     out[ulong(row) * p.n + j] = d * sc * (float(int(v)) - 32.0f);
 }
 
-// One threadgroup of 256 threads per row.
+// One threadgroup of 256 threads per row (float4 vectorized, register-resident up to n_embd=4096).
 kernel void rms_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                      device float *out [[buffer(2)]], constant NormParams &p [[buffer(3)]],
                      uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
                      uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[32];
-    device const float *xr = x + ulong(row) * p.n_embd;
+    const uint n4 = p.n_embd / 4;
+    device const float4 *xr = (device const float4 *)(x + ulong(row) * p.n_embd);
+    float4 reg[4];
     float sum = 0.0f;
-    for (uint i = t; i < p.n_embd; i += nt) sum += xr[i] * xr[i];
+    uint k = 0;
+    for (uint i = t; i < n4; i += nt, k++) {
+        float4 v = xr[i];
+        if (k < 4) reg[k] = v;
+        sum += dot(v, v);
+    }
     sum = simd_sum(sum);
     if (lane == 0) part[sg] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -38,9 +45,54 @@ kernel void rms_norm(device const float *x [[buffer(0)]], device const float *w 
         if (lane == 0) part[0] = s;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv = 1.0f / sqrt(part[0] / float(p.n_embd) + p.eps);
-    device float *o = out + ulong(row) * p.n_embd;
-    for (uint i = t; i < p.n_embd; i += nt) o[i] = xr[i] * inv * w[i];
+    float inv = rsqrt(part[0] / float(p.n_embd) + p.eps);
+    device const float4 *wr = (device const float4 *)w;
+    device float4 *o = (device float4 *)(out + ulong(row) * p.n_embd);
+    k = 0;
+    for (uint i = t; i < n4; i += nt, k++) {
+        float4 v = (k < 4) ? reg[k] : xr[i];
+        o[i] = v * inv * wr[i];
+    }
+}
+
+// Fused residual add + register-resident RMS norm: x[row] += res[row]; out[row] = rms_norm(x[row]) * w.
+// Eliminates one dispatch, one barrier, and two full memory reads of x at every layer transition.
+kernel void add_rms_norm(device float *x [[buffer(0)]], device const float *res [[buffer(1)]],
+                         device const float *w [[buffer(2)]], device float *out [[buffer(3)]],
+                         constant NormParams &p [[buffer(4)]],
+                         uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
+                         uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[32];
+    const uint n4 = p.n_embd / 4;
+    device float4 *xr = (device float4 *)(x + ulong(row) * p.n_embd);
+    device const float4 *rr = (device const float4 *)(res + ulong(row) * p.n_embd);
+    float4 reg[4];
+    float sum = 0.0f;
+    uint k = 0;
+    for (uint i = t; i < n4; i += nt, k++) {
+        float4 v = xr[i] + rr[i];
+        xr[i] = v;
+        if (k < 4) reg[k] = v;
+        sum += dot(v, v);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) part[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float s = lane < (nt + 31) / 32 ? part[lane] : 0.0f;
+        s = simd_sum(s);
+        if (lane == 0) part[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt(part[0] / float(p.n_embd) + p.eps);
+    device const float4 *wr = (device const float4 *)w;
+    device float4 *o = (device float4 *)(out + ulong(row) * p.n_embd);
+    k = 0;
+    for (uint i = t; i < n4; i += nt, k++) {
+        float4 v = (k < 4) ? reg[k] : xr[i];
+        o[i] = v * inv * wr[i];
+    }
 }
 
 // float32 sin and cos computed the way NumPy 2.3 does (Cody-Waite reduction, then
@@ -110,40 +162,48 @@ kernel void kv_store(device const float *k [[buffer(0)]], device const float *v 
     v_cache[dst + 1] = half(v[src + 1]);
 }
 
-kernel void swiglu(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
-                   device float *out [[buffer(2)]], constant VecParams &p [[buffer(3)]],
+kernel void swiglu(device const float4 *gate [[buffer(0)]], device const float4 *up [[buffer(1)]],
+                   device float4 *out [[buffer(2)]], constant VecParams &p [[buffer(3)]],
                    uint i [[thread_position_in_grid]]) {
-    if (i >= p.n) return;
-    float g = gate[i];
+    if (i >= p.n / 4) return;
+    float4 g = gate[i];
     out[i] = g / (1.0f + precise::exp(-g)) * up[i];
 }
 
-kernel void add(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
+kernel void add(device const float4 *a [[buffer(0)]], device const float4 *b [[buffer(1)]], device float4 *out [[buffer(2)]],
                 constant VecParams &p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
-    if (i < p.n) out[i] = a[i] + b[i];
+    if (i < p.n / 4) out[i] = a[i] + b[i];
 }
 
 static inline void better(thread float &bv, thread uint &bi, float v, uint i) {
     if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
 }
 
-// One threadgroup of 1024 threads per row; ties go to the lower ID.
-kernel void argmax(device const float *logits [[buffer(0)]], device uint *token [[buffer(1)]],
+// One threadgroup of 1024 threads per row (float4 vectorized); ties go to the lower ID.
+kernel void argmax(device const float4 *logits [[buffer(0)]], device uint *token [[buffer(1)]],
                    constant VecParams &p [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
                    uint t [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]],
                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float pv[32];
     threadgroup uint pi[32];
-    device const float *z = logits + ulong(row) * p.n;
-    float bv = -INFINITY;
+    const uint n4 = p.n / 4;
+    device const float4 *z = logits + ulong(row) * n4;
+    float bv = -FLT_MAX;
     uint bi = 0xFFFFFFFFu;
-    for (uint i = t; i < p.n; i += nt) better(bv, bi, z[i], i);
+    for (uint i = t; i < n4; i += nt) {
+        float4 v = z[i];
+        uint base = i * 4;
+        better(bv, bi, v.x, base);
+        better(bv, bi, v.y, base + 1);
+        better(bv, bi, v.z, base + 2);
+        better(bv, bi, v.w, base + 3);
+    }
     for (ushort o = 16; o > 0; o /= 2) better(bv, bi, simd_shuffle_down(bv, o), simd_shuffle_down(bi, o));
     if (lane == 0) { pv[sg] = bv; pi[sg] = bi; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
         bool live = lane < (nt + 31) / 32;
-        bv = live ? pv[lane] : -INFINITY;
+        bv = live ? pv[lane] : -FLT_MAX;
         bi = live ? pi[lane] : 0xFFFFFFFFu;
         for (ushort o = 16; o > 0; o /= 2) better(bv, bi, simd_shuffle_down(bv, o), simd_shuffle_down(bi, o));
         if (lane == 0) token[row] = bi;

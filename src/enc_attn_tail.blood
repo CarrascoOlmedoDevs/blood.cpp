@@ -4,8 +4,8 @@ namespace bcpp
 @derive(Copy)
 pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe }
 
-/// Threads per threadgroup: 8 simdgroups of 32. Matches `ATTN_TAIL_SG` in `attn_tail.metal`.
-priv const ATTN_TAIL_THREADS: u32 = 256
+/// Threads per threadgroup: 4 simdgroups of 32. Matches `ATTN_TAIL_SG` in `attn_tail.metal`.
+priv const ATTN_TAIL_THREADS: u32 = 128
 
 pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
     let r = s.heads / s.kv_heads
@@ -39,5 +39,5 @@ pub fn AttnTailPipes.enc_prefill(p: AttnTailPipes, e: Enc, s: Shape, a: AttnPara
     e.buf(3, out.buf, out.off)?
     e.params(4, a.words())?
     e.params(5, [n])?
-    e.dispatch([s.kv_heads, n, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
+    e.dispatch([s.kv_heads, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
 }

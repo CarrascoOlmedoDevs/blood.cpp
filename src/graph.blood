@@ -192,15 +192,14 @@ priv fn read_f32(b: Buf, off: u64, count: u64) -> Vec<f32> needs { GpuSys } fail
     bytes_f32(bytes)
 }
 
-/// Feed-forward half of layer `li` for `n` rows: residual add of `o`, ffn_norm, gate/up,
-/// swiglu, down, residual add. `pre` picks the prefill matrix kernel.
-priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+/// Feed-forward half of layer `li` for `n` rows: fused residual add + ffn_norm, gate/up,
+/// swiglu, down, then either fused residual add + next norm (when `next_norm_off != 0`) or plain
+/// residual add. `pre` picks the prefill matrix kernel.
+priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_off: u64) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let ly = gr.layers[li]
     let ne = n * c.n_embd
-    gr.ops.enc_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.x, 0), ne)?
-    e.barrier()?
-    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
     e.barrier()?
     gr.mat(e, ly.ffn_gate, gr.xn, gr.gate, n, pre)?
     gr.mat(e, ly.ffn_up, gr.xn, gr.up, n, pre)?
@@ -209,7 +208,11 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool) needs { Gpu
     e.barrier()?
     gr.mat(e, ly.ffn_down, gr.act, gr.o, n, pre)?
     e.barrier()?
-    gr.ops.enc_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.x, 0), ne)?
+    if next_norm_off != 0 {
+        gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, next_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    } else {
+        gr.ops.enc_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.x, 0), ne)?
+    }
     e.barrier()?
 }
 
@@ -231,11 +234,13 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
         e.barrier()?
     }
+    if from < to {
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
     for li in from..to {
         let ly = gr.layers[li]
         let kv_off = li * layer_bytes
-        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-        e.barrier()?
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
@@ -248,7 +253,8 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         e.barrier()?
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
         e.barrier()?
-        gr.enc_ffn(e, li, n, true)?
+        let next_norm = if li + 1 < to { gr.layers[li + 1].attn_norm.off } else { 0u64 }
+        gr.enc_ffn(e, li, n, true, next_norm)?
     }
 }
 
@@ -298,21 +304,31 @@ priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_le
     }
     let agent_stride = c.layers * c.kv_heads * gr.cap_t * c.head_dim
     let r = gr.rows
-    let tk: Vec<u32> = []
-    let ps: Vec<u32> = []
-    let tl: Vec<u32> = []
-    let rb: Vec<u32> = []
+    // Zero-allocation writes directly through reused `gr.io`.
+    gr.io.clear()
     for a in 0u32..r {
         let src = if a < n_rows { a.to_u64() } else { 0u64 }
-        tk.push(tokens[src])
-        ps.push(positions[src])
-        tl.push(tail_lens[src])
-        rb.push(a * agent_stride + (tail_lens[src] - 1) * c.head_dim)
+        gr.io.push_u32_le(tokens[src])
     }
-    gr.put_u32s(gr.tokens, tk)?
-    gr.put_u32s(gr.pos, ps)?
-    gr.put_u32s(gr.tail_len, tl)?
-    gr.put_u32s(gr.row_base, rb)?
+    gr.tokens.write(0, gr.io)?
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(positions[src])
+    }
+    gr.pos.write(0, gr.io)?
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(tail_lens[src])
+    }
+    gr.tail_len.write(0, gr.io)?
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(a * agent_stride + (tail_lens[src] - 1) * c.head_dim)
+    }
+    gr.row_base.write(0, gr.io)?
 }
 
 /// Decode layers `from..to` for `gr.rows` rows. `from == 0` adds the embedding, and `head`
@@ -334,12 +350,14 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
         e.barrier()?
     }
+    if from < to {
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
     for li in from..to {
         let ly = gr.layers[li]
         let sh = li * shared_layer
         let tl = li * tail_layer
-        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-        e.barrier()?
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, false)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, false)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, false)?
@@ -355,11 +373,20 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         e.barrier()?
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, false)?
         e.barrier()?
-        gr.enc_ffn(e, li, n, false)?
+        let next_norm = if li + 1 < to {
+            gr.layers[li + 1].attn_norm.off
+        } else if head {
+            gr.output_norm.off
+        } else {
+            0u64
+        }
+        gr.enc_ffn(e, li, n, false, next_norm)?
     }
     if head {
-        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-        e.barrier()?
+        if from >= to {
+            gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+            e.barrier()?
+        }
         gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
         e.barrier()?
         gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?

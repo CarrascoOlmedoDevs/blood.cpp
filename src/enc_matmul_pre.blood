@@ -2,9 +2,9 @@
 namespace bcpp
 
 /// Rows and output columns per threadgroup, and threads. Match `matmul_pre.metal`.
-priv const PRE_R: u32 = 32
+priv const PRE_R: u32 = 64
 priv const PRE_O: u32 = 64
-priv const PRE_THREADS: u32 = 128
+priv const PRE_THREADS: u32 = 256
 
 @derive(Copy)
 pub struct MatmulPrePipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe }
