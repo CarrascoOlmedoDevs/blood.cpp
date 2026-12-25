@@ -50,7 +50,7 @@ def main():
             path = os.path.join(tmp, f"case{k}.txt")
             with open(path, "wb") as f:
                 f.write(s.encode("utf-8"))
-            want = last_json_line([llama, "-m", model, "-f", path, "--ids"])
+            want = last_json_line([llama, "-m", model, "-f", path, "--ids", "--no-escape"])
             try:
                 got = last_json_line([blood, "tokenize", model, path])
             except Exception as e:  # blood_cpp crashed or printed something unparsable

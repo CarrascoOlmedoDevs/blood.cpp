@@ -1,0 +1,103 @@
+namespace bcpp
+
+priv const TOK_M1: str = "models/l32-1b-q4_0.gguf"
+
+priv fn ids_eq(got: [u32], want: [u32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+priv fn bytes_eq(got: [u8], want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+/// Encodes `text` without BOS, decodes it back, and checks the bytes are unchanged.
+priv fn check_round_trip(tok: Tokenizer, text: str) -> bool {
+    let ids = tok.encode(text, false)
+    let back = tok.decode(ids)
+    bytes_eq(back, std.bytes.of_str(text))
+}
+
+test "reads the vocabulary from the header" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(TOK_M1)?
+        assert tok.vocab.len() == 128256 && tok.bos == 128000 && tok.eos == 128009
+        assert tok.special.len() == 256
+        assert bytes_eq(tok.token_bytes(9906), std.bytes.of_str("Hello"))
+        assert bytes_eq(tok.token_bytes(1917), std.bytes.of_str(" world"))
+        assert bytes_eq(tok.token_bytes(128009), std.bytes.of_str("<|eot_id|>"))
+        assert tok.token_bytes(999999).is_empty()
+    }
+}
+
+test "BOS is added only when asked" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(TOK_M1)?
+        assert ids_eq(tok.encode("Hello world", true), [128000u32, 9906, 1917])
+        assert ids_eq(tok.encode("Hello world", false), [9906u32, 1917])
+        assert ids_eq(tok.encode("", true), [128000u32])
+        assert tok.encode("", false).is_empty()
+    }
+}
+
+test "matches llama-tokenize on mixed text with a special token" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(TOK_M1)?
+        // IDs from llama-tokenize b13707 on the same text.
+        let want = [128000u32, 9906, 1917, 0, 358, 2846, 220, 1618, 271, 220, 220, 4513, 10961, 100282, 88344, 79468, 100365, 35470, 28584, 128009, 87]
+        let got = tok.encode("Hello world! I'm  here\n\n  123456 नमस्ते 🙂<|eot_id|>x", true)
+        assert ids_eq(got, want)
+        assert ids_eq(tok.encode("<|eot_id|>x", false), [128009u32, 87])
+    }
+}
+
+test "multi-byte text survives encode then decode" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(TOK_M1)?
+        assert check_round_trip(tok, "emoji 🙂🎉👩‍💻 done")
+        assert check_round_trip(tok, "हिन्दी में नमस्ते दुनिया")
+        assert check_round_trip(tok, "日本語のテキストです。")
+        assert check_round_trip(tok, "مرحبا بالعالم")
+        assert check_round_trip(tok, "<|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|>")
+    }
+}
+
+test "the stream decoder holds back a split sequence" {
+    let d = Utf8Decoder.new()
+    let smile = std.bytes.of_str("a🙂")
+    assert d.push(smile.view_of()[0..2]) == "a"
+    assert d.push(smile.view_of()[2..4]) == ""
+    assert d.push(smile.view_of()[4..5]) == "🙂"
+    assert d.finish() == ""
+}
+
+test "the stream decoder rebuilds text from single tokens" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(TOK_M1)?
+        let text = "नमस्ते 日本 🙂 مرحبا 龘 𓀀"
+        let d = Utf8Decoder.new()
+        let out: str = ""
+        let held = false
+        for id in tok.encode(text, false) {
+            let piece = d.push(tok.token_bytes(id))
+            if !d.pending.is_empty() { held = true }
+            out.push(piece)
+        }
+        out.push(d.finish())
+        assert out == text
+        // 龘 and 𓀀 are split across byte tokens, so the decoder had to wait.
+        assert held
+    }
+}
+
+test "the stream decoder replaces bad bytes" {
+    let d = Utf8Decoder.new()
+    let bad: Vec<u8> = [104u8, 0xFF, 105]
+    assert d.push(bad) == "h\u{FFFD}i"
+    let cut: Vec<u8> = [0xE6u8, 0x97]
+    assert d.push(cut) == ""
+    assert d.finish() == "\u{FFFD}\u{FFFD}"
+}

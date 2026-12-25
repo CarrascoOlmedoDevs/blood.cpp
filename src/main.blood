@@ -1,4 +1,5 @@
-/// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full; `blood_cpp info MODEL` prints the model config.
+/// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full; `blood_cpp info MODEL` prints the model config;
+/// `blood_cpp tokenize MODEL FILE` prints the token IDs of a text file.
 namespace bcpp
 
 priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
@@ -15,7 +16,26 @@ priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+/// Prints the token IDs of the UTF-8 text in `file`, BOS first, as a JSON array on one line.
+priv fn tokenize(model: str, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let tok = Tokenizer.from_file(model)?
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+    let ids = tok.encode(text, true)
+    let s: str = "["
+    for k in 0u64..ids.len() {
+        if k > 0 { s.push(", ") }
+        s.push("${ids[k]}")
+    }
+    s.push("]\n")
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let command = if args.len() > 0 { args[0].clone() } else { "help" }
     provide { GpuSys } {
@@ -26,7 +46,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                     if args.len() < 2 { fail GpuError { message: "usage: blood_cpp info MODEL" } }
                     info(args[1].clone())?
                 }
-                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL" }
+                "tokenize" => {
+                    if args.len() < 3 { fail GpuError { message: "usage: blood_cpp tokenize MODEL FILE" } }
+                    tokenize(args[1].clone(), args[2].clone())?
+                }
+                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE" }
             }
             0u8
         } catch {
