@@ -11,12 +11,13 @@ struct Partial {
         z=z*r+w; m=top;
     }
 };
-KERNEL attend(const float *q,const H *cache,float *o,int p,int tail,int batch,int causal){
+KERNEL attend(const float *q,const H *cache,float *o,int p,int tail,int batch,int causal,const int *ids){
     __shared__ H tile[16*128];
     int tid=threadIdx.x,l=tid%32,h=blockIdx.y;
     int agent=blockIdx.x*(blockDim.x/256)+tid/256;
     // A prefill CTA covers one position. Mask all future positions.
     if(causal)p=p-batch+agent+1;
+    if(!causal)tail=ids[batch];
     int j=agent*2048+h*512+((tid/32)%8)*64+l;
     float x=q[j],y=q[j+32];
     Partial pre,own;

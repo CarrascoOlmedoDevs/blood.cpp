@@ -44,7 +44,7 @@ def validate():
                     ref[i,sl]=(w@a[:,h,1])/w.sum(axis=1,keepdims=True)
             out=cp.empty_like(cp.asarray(q))
             for g in ([1] if b==1 else [1,2,4]):
-                kernel((b//g,4),(256*g,),(cp.asarray(q),cp.asarray(kv),out,*map(np.int32,(p,t,b,0))))
+                kernel((b//g,4),(256*g,),(cp.asarray(q),cp.asarray(kv),out,*map(np.int32,(p,t,b,0)),cp.full(b+1,t,dtype=cp.int32)))
                 y=out.get()
                 np.testing.assert_allclose(y,ref,rtol=2e-5,atol=5e-6,equal_nan=False)
                 worst=max(worst,float(abs(y-ref).max()))

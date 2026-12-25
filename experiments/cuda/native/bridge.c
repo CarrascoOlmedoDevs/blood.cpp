@@ -13,7 +13,10 @@ typedef CUdeviceptr Ptr;
 static Ptr weights,cache,buf[12];
 static CUfunction grouped,embed,rms,mm,gate,rope,attend;
 static int B,capacity,reuse=1;
-static int parallel,decoding;
+static int parallel,decoding,graph_mode,step;
+static CUstream stream;
+static CUgraph graph;
+static CUgraphExec replay;
 static LARGE_INTEGER pp_start,clock_start,frequency;
 static int enabled(const char *key){
     const char *v=getenv(key);
@@ -31,12 +34,14 @@ void nd_decoding(void){
     QueryPerformanceCounter(&now);
     printf("prefill_ms %.6f\n",1000.0*(now.QuadPart-pp_start.QuadPart)/frequency.QuadPart);
     decoding=1;
+    graph_mode=enabled("BF_GRAPH");
+    if(graph_mode)CHECK(cuStreamCreate(&stream,CU_STREAM_NON_BLOCKING));
 }
 
 
 static CUmodule mod;
 #define FN(f) CHECK(cuModuleGetFunction(&f,mod,#f))
-#define RUN(f,gx,gy,threads,...) do { void *args[]={__VA_ARGS__}; CHECK(cuLaunchKernel(f,gx,gy,1,threads,1,1,0,0,args,0)); } while(0)
+#define RUN(f,gx,gy,threads,...) do { void *args[]={__VA_ARGS__}; CHECK(cuLaunchKernel(f,gx,gy,1,threads,1,1,0,stream,args,0)); } while(0)
 int nd_open(const unsigned char *path,uint64_t len,int slots){
     if(!len||len>=4096||slots<1||slots>32768)return 1;
     wchar_t file[4097];
@@ -66,7 +71,7 @@ int nd_open(const unsigned char *path,uint64_t len,int slots){
 
     return 0;
 }
-static int ids[64];
+static int ids[65];
 void nd_token(int i,int id){
     if((unsigned)i>=64||(unsigned)id>=32000)exit(3);
     ids[i]=id;
@@ -74,32 +79,51 @@ void nd_token(int i,int id){
 void nd_embed(int b){
     if(b<1||b>(decoding?16:64))exit(4);
     B=b;
-    CHECK(cuMemcpyHtoD(buf[11],ids,b*4));
+    if(decoding)ids[b]=++step;
+    CHECK(cuMemcpyHtoD(buf[11],ids,(b+decoding)*4));
+    if(graph_mode){
+        // Finish the synchronous HtoD before using a non-blocking stream.
+        CHECK(cuCtxSynchronize());
+        if(replay)return;
+        CHECK(cuStreamBeginCapture(stream,CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+    }
     Ptr w=weights+offset[0];
     RUN(embed,8,B,256,&w,&buf[11],&buf[0]);
 }
 void nd_norm(int weight){
+    if(replay)return;
     Ptr w=weights+offset[weight];
     RUN(rms,B,1,256,&w,&buf[0],&buf[1]);
 }
 void nd_mm(int weight,int src,int dst,int n,int rows,int add){
+    if(replay)return;
     Ptr w=weights+offset[weight];
     if(B%8==0&&reuse&&rows!=32000){RUN(grouped,rows/8,B/8,256,&w,&buf[src],&buf[dst],&n,&rows,&add);return;}
     RUN(mm,rows/8,B,256,&w,&buf[src],&buf[dst],&n,&rows,&add);
 }
 void nd_gate(void){
+    if(replay)return;
     RUN(gate,22*B,1,256,&buf[6],&buf[7]);
 }
 void nd_attn(int layer,int p,int t,int group){
     int pos=t?p+t-1:p-B,slot=t?p+(t-1)*B:p-B;
     if(pos<0||pos>=2048||slot+B>capacity||group<1||group>4||B%group)exit(5);
+    if(replay)return;
     Ptr kv=cache+1024ull*layer*capacity;
-    RUN(rope,32,B,32,&buf[2],&buf[3],&buf[4],&kv,&pos,&slot,&t);
+    RUN(rope,32,B,32,&buf[2],&buf[3],&buf[4],&kv,&pos,&slot,&t,&buf[11]);
     int causal=!decoding;
-    RUN(attend,B/group,4,256*group,&buf[2],&kv,&buf[5],&p,&t,&B,&causal);
+    RUN(attend,B/group,4,256*group,&buf[2],&kv,&buf[5],&p,&t,&B,&causal,&buf[11]);
 }
 static float logits[16*32000];
 void nd_read(void){
+    if(graph_mode){
+        if(!replay){
+            CHECK(cuStreamEndCapture(stream,&graph));
+            CHECK(cuGraphInstantiate(&replay,graph,0));
+        }
+        CHECK(cuGraphLaunch(replay,stream));
+        CHECK(cuStreamSynchronize(stream));
+    }
     CHECK(cuMemcpyDtoH(logits,buf[10],B*32000*4));
 }
 int nd_best(int i){
