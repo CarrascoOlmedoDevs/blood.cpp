@@ -1,0 +1,22 @@
+[
+ "Hello world",
+ "I'm sure they'LL say we've 'Done it'",
+ "def f(x):\n    return x**2  # square\n\n\n",
+ "नमस्ते, आप कैसे हैं?",
+ "東京は日本の首都です。",
+ "😀👩‍👩‍👧 emoji 🏳️‍🌈!",
+ "  leading and trailing  ",
+ "\t\ttabs\r\nand crlf\r\n\r\n",
+ "1234567890 3.14159 1,000,000",
+ "<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>",
+ "a<|not_special|>b",
+ "naïve café Ünïcödé Straße",
+ "ⅣⅫ ½ ² ٣٤٥ ៣",
+ "x",
+ "\n",
+ "   \n   \n x",
+ "{\"k\": [1, 2, {\"z\": null}]}",
+ "// C++\n#include <vector>\nint main(){return 0;}",
+ "!!!???...---\n\n===",
+ "שלום עולם مرحبا بالعالم สวัสดีครับ"
+]

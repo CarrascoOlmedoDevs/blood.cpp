@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "gguf"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:b9df1cfb531a2dc16595e1d11f1aa96418bb0540d71bb24f1c3b9db814d6e78c"
+      path: "pkg/gguf"
+    }
+  ]
+}

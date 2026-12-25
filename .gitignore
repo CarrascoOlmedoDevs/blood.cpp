@@ -22,3 +22,9 @@ vendor/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Gate 0 & test artifacts
+gate0/data/
+gate0/out/
+verify-output/
+tests/fixtures/
