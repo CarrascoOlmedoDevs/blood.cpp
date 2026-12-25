@@ -1,0 +1,427 @@
+/// The live view for `agents --demo` (PLAN.md section 7, M6-1): one pane per agent in a 4x2 or
+/// 2x4 grid, drawn with plain ANSI codes. Each frame is built in one buffer and written with one
+/// `write_out`, so drawing adds one short write per step. The screen is restored by `defer` on a
+/// normal exit, on a failure, and on Ctrl-C, which ends the run after the current step.
+namespace bcpp
+
+/// Terminal size used when stdout is no terminal and `COLUMNS` and `LINES` are not set.
+priv const DEMO_COLS: u64 = 120
+priv const DEMO_ROWS: u64 = 36
+/// Codepoints kept per agent; older text has scrolled out of every pane long before this.
+priv const DEMO_KEEP: u64 = 4096
+/// Status and info lines above the panes.
+priv const DEMO_TOP: u64 = 2
+
+/// Where the panes go. `pane_w` and `pane_h` include the border; `panes` is false when the
+/// terminal is too small for any pane, and then only the status lines are drawn.
+@derive(Copy)
+pub struct DemoLayout {
+    pub cols: u64
+    pub rows: u64
+    pub grid_cols: u64
+    pub grid_rows: u64
+    pub pane_w: u64
+    pub pane_h: u64
+    pub panes: bool
+}
+
+/// Splits a `cols` by `rows` terminal for `n` agents: 4 panes across when each gets at least
+/// 24 columns, else 2 across.
+pub fn demo_layout(cols: u64, rows: u64, n: u64) -> DemoLayout {
+    let k = if n == 0 { 1u64 } else { n }
+    let across: u64 = if cols >= 96 { 4 } else { 2 }
+    let gc = if k < across { k } else { across }
+    let gr = (k + gc - 1) / gc
+    let pw = cols / gc
+    let ph = if rows > DEMO_TOP { (rows - DEMO_TOP) / gr } else { 0 }
+    DemoLayout { cols: cols, rows: rows, grid_cols: gc, grid_rows: gr, pane_w: pw, pane_h: ph, panes: pw >= 6 && ph >= 3 }
+}
+
+/// Appends the codepoints of `text` that are safe to draw in one cell each. A newline stays a
+/// newline, a tab becomes a space, and other control characters (ESC included) are dropped,
+/// so model output can never move the cursor. Codepoints that may be zero or two cells wide
+/// become `?`.
+pub fn demo_sanitize(text: str, mut out: Vec<u32>) {
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == 10 {
+            out.push(10)
+        } else if c == 9 {
+            out.push(32)
+        } else if c < 32 || c == 127 || (c >= 0x80 && c < 0xA0) || c == 0xAD {
+            continue
+        } else if c >= 0x300 && c < 0x370 {
+            continue
+        } else if c < 0x1100 || (c >= 0x2010 && c < 0x2028) {
+            out.push(c)
+        } else {
+            out.push(63)
+        }
+    }
+}
+
+/// Word-wraps `cps` to `width` cells and returns the last `height` lines, none longer than
+/// `width`. A word longer than a line is broken mid-word.
+pub fn demo_wrap(cps: [u32], width: u64, height: u64) -> Vec<Vec<u32>> {
+    let lines: Vec<Vec<u32>> = []
+    if width == 0 || height == 0 { return lines }
+    let cur: Vec<u32> = []
+    for c in cps {
+        if c == 10 {
+            lines.push(std.mem.take(mut cur))
+            continue
+        }
+        if cur.len() == width {
+            let cut: u64 = width
+            if c != 32 {
+                let k: u64 = width
+                while k > 0 {
+                    k -= 1
+                    if cur[k] == 32 {
+                        cut = k
+                        break
+                    }
+                }
+            }
+            if cut == width || cut == 0 {
+                lines.push(std.mem.take(mut cur))
+            } else {
+                let rest = cur.slice(cut + 1, width)
+                lines.push(cur.slice(0, cut))
+                cur = rest
+            }
+            if c == 32 && cur.len() == 0 { continue }
+        }
+        cur.push(c)
+    }
+    lines.push(cur)
+    if lines.len() <= height { return lines }
+    lines.slice(lines.len() - height, lines.len())
+}
+
+priv fn push_cp(mut b: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        b.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        b.push_byte((0xC0 | (c >> 6)).to_u8())
+        b.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        b.push_byte((0xE0 | (c >> 12)).to_u8())
+        b.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (c >> 18)).to_u8())
+        b.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+/// Pushes the ASCII text `s` cut or space-padded to exactly `w` cells.
+priv fn push_fit(mut b: std.bytes.Bytes, s: str, w: u64) {
+    if s.len() >= w {
+        b.push_str(s[0..w])
+        return
+    }
+    b.push_str(s)
+    for _i in s.len()..w { b.push_byte(32) }
+}
+
+priv fn push_rep(mut b: std.bytes.Bytes, s: str, n: u64) {
+    for _i in 0u64..n { b.push_str(s) }
+}
+
+/// Moves the cursor to row `r` (from 1), column 1.
+priv fn push_goto(mut b: std.bytes.Bytes, r: u64) {
+    b.push_str("\u{1B}[")
+    b.push_u64(r)
+    b.push_str(";1H")
+}
+
+/// Nanoseconds as milliseconds with one decimal.
+priv fn ms1(ns: u64) -> str {
+    let t = ns / 100000
+    "${t / 10}.${t % 10}"
+}
+
+/// `tokens` per `ns` as tokens per second with one decimal.
+priv fn rate1(tokens: u64, ns: u64) -> str {
+    if ns == 0 { return "0.0" }
+    let t = tokens * 10000000000 / ns
+    "${t / 10}.${t % 10}"
+}
+
+/// What one frame shows besides the panes.
+pub struct DemoStatus {
+    pub n_agents: u64
+    pub prefix_len: u64
+    pub step: u64
+    pub steps: u64
+    pub last_step_ns: u64
+    pub tokens: u64
+    pub decode_ns: u64
+    pub info: str
+}
+
+/// Builds one whole frame: status bar, info line, and one bordered pane per agent showing the
+/// tail of its text. `done[a]` marks a finished agent.
+pub fn demo_frame(lay: DemoLayout, st: DemoStatus, texts: [Vec<u32>], counts: [u64], done: [bool]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(lay.cols * lay.rows * 4 + 256)
+    b.push_str("\u{1B}[H\u{1B}[7m")
+    push_fit(mut b, " blood.cpp | ${rate1(st.tokens, st.decode_ns)} tok/s | step ${ms1(st.last_step_ns)} ms | ${st.step}/${st.steps} | ${st.n_agents} agents | shared prefix ${st.prefix_len} tok | KV reads/step: 1x (shared)", lay.cols)
+    b.push_str("\u{1B}[0m")
+    push_goto(mut b, 2)
+    push_fit(mut b, " ${st.info}", lay.cols)
+    if lay.panes {
+        let iw = lay.pane_w - 2
+        let ih = lay.pane_h - 2
+        let wrapped: Vec<Vec<Vec<u32>>> = [demo_wrap(texts[a], iw, ih) for a in 0u64..texts.len()]
+        for gr in 0u64..lay.grid_rows {
+            for line in 0u64..lay.pane_h {
+                push_goto(mut b, DEMO_TOP + gr * lay.pane_h + line + 1)
+                for gc in 0u64..lay.grid_cols {
+                    let a = gr * lay.grid_cols + gc
+                    if a >= texts.len() {
+                        push_rep(mut b, " ", lay.pane_w)
+                        continue
+                    }
+                    if line == 0 {
+                        let tag = if done[a] { "done" } else { "live" }
+                        let title = "agent $a | ${counts[a]} tok | $tag"
+                        b.push_str("┌─")
+                        let room = lay.pane_w - 3
+                        if title.len() + 2 <= room {
+                            b.push_str(" ")
+                            b.push_str(title)
+                            b.push_str(" ")
+                            push_rep(mut b, "─", room - title.len() - 2)
+                        } else {
+                            push_rep(mut b, "─", room)
+                        }
+                        b.push_str("┐")
+                    } else if line == lay.pane_h - 1 {
+                        b.push_str("└")
+                        push_rep(mut b, "─", iw)
+                        b.push_str("┘")
+                    } else {
+                        b.push_str("│")
+                        let k = line - 1
+                        let used: u64 = 0
+                        if k < wrapped[a].len() {
+                            for c in wrapped[a][k] { push_cp(mut b, c) }
+                            used = wrapped[a][k].len()
+                        }
+                        push_rep(mut b, " ", iw - used)
+                        b.push_str("│")
+                    }
+                }
+                // After a full-width row the cursor still sits on the last cell, so this would erase it.
+                if lay.grid_cols * lay.pane_w < lay.cols { b.push_str("\u{1B}[K") }
+            }
+        }
+    }
+    // The first row below what was drawn. A row past the bottom would be clamped to the last one
+    // and erase it.
+    let next = if lay.panes { DEMO_TOP + lay.grid_rows * lay.pane_h + 1 } else { DEMO_TOP + 1 }
+    if next <= lay.rows {
+        push_goto(mut b, next)
+        b.push_str("\u{1B}[J")
+    }
+    b
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v == "" { return fallback }
+    let x = std.num.parse_u64(v) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+    if x == 0 { fallback } else { x }
+}
+
+/// The terminal's columns and rows. Falls back to `COLUMNS` and `LINES`, then to the defaults,
+/// when stdout is no terminal or reports a zero size.
+priv fn demo_size() -> (u64, u64) needs { std.sys.Tty, std.sys.Env } {
+    let stdout = std.os.from_raw(1i32)
+    // Gives the descriptor back still open; closing it would close stdout.
+    defer { let _raw = std.os.into_raw(move stdout) }
+    let ws = try { std.sys.Tty.winsize(stdout)? } catch {
+        std.sys.IoError { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 }
+    }
+    if ws.cols > 0 && ws.rows > 0 { return (ws.cols.to_u64(), ws.rows.to_u64()) }
+    (env_u64("COLUMNS", DEMO_COLS), env_u64("LINES", DEMO_ROWS))
+}
+
+/// True once Ctrl-C has arrived. Never blocks.
+priv fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { GpuError } {
+    let sig = try { std.sys.Signals.try_recv(w)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read signals" }
+    }
+    sig is .Some(_)
+}
+
+priv fn write_frame(b: [u8]) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(b)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+/// Leaves the alternate screen and shows the cursor. Runs from `defer`, so it cannot fail.
+priv fn leave_screen() needs { std.sys.Stdio } {
+    let _r = try std.sys.Stdio.write_out(std.bytes.of_str("\u{1B}[0m\u{1B}[?25h\u{1B}[?1049l"))
+}
+
+/// Timings of one demo run, for the summary printed after the screen is restored.
+pub struct DemoStats {
+    pub steps: u64
+    pub tokens: u64
+    pub step_ns: Vec<u64>
+    pub draw_ns: Vec<u64>
+    pub texts: Vec<str>
+    /// Ctrl-C ended the run early.
+    pub interrupted: bool
+}
+
+priv fn demo_screen(g: Gpu, m: Model, tok: Tokenizer, prefix: [u32], sufs: Vec<Vec<u32>>, n: u32, ignore_eos: bool) -> DemoStats needs { GpuSys, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
+    let na = sufs.len()
+    let (cols, rows) = demo_size()
+    let lay = demo_layout(cols, rows, na)
+    let longest: u64 = 0
+    for s in sufs { if s.len() > longest { longest = s.len() } }
+    let total: u64 = if n == 0 { 0 } else { longest + n.to_u64() - 1 }
+    let texts: Vec<Vec<u32>> = []
+    let full: Vec<str> = []
+    let decs: Vec<Utf8Decoder> = []
+    let counts: Vec<u64> = []
+    let done: Vec<bool> = []
+    for _a in 0u64..na {
+        let e: Vec<u32> = []
+        texts.push(e)
+        full.push("")
+        decs.push(Utf8Decoder.new())
+        counts.push(0)
+        done.push(false)
+    }
+    // Opened before the screen changes and closed after it is restored, so Ctrl-C can never kill
+    // the process while the alternate screen is up.
+    let sigs = try { std.sys.Signals.open([std.sys.Signal.Int])? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot watch for Ctrl-C" }
+    }
+    defer { let _r = try std.sys.Signals.close(move sigs) }
+    write_frame(std.bytes.of_str("\u{1B}[?1049h\u{1B}[?25l\u{1B}[2J"))?
+    defer leave_screen()
+    let st = DemoStatus { n_agents: na, prefix_len: prefix.len(), step: 0, steps: total, last_step_ns: 0, tokens: 0, decode_ns: 0, info: "prefilling ${prefix.len()} shared tokens once for $na agents..." }
+    write_frame(demo_frame(lay, st, texts, counts, done).view_of())?
+    let ag = Agents.open(g, m, prefix, sufs, n, ignore_eos)?
+    let draw_ns: Vec<u64> = []
+    let max_draw: u64 = 0
+    let stop = interrupted(sigs)?
+    while !stop && !ag.finished() {
+        let got = ag.step()?
+        for a in 0u64..na {
+            done[a] = ag.done[a]
+            if !got[a] { continue }
+            let t = ag.generated[a][ag.generated[a].len() - 1]
+            let piece = decs[a].push(tok.token_bytes(t))
+            full[a].push(piece)
+            demo_sanitize(piece, mut texts[a])
+            if texts[a].len() > DEMO_KEEP { texts[a] = texts[a].slice(texts[a].len() - DEMO_KEEP / 2, texts[a].len()) }
+            counts[a] += 1
+            st.tokens += 1
+        }
+        let last = ag.step_ns[ag.step_ns.len() - 1]
+        st.step = ag.steps.to_u64()
+        st.last_step_ns = last
+        st.decode_ns += last
+        st.info = "prefill ${ms1(ag.prefill_ns)} ms | last draw ${ms(if draw_ns.len() > 0 { draw_ns[draw_ns.len() - 1] } else { 0 })} ms (max ${ms(max_draw)} ms)"
+        let d0 = std.perf.now_ns()
+        write_frame(demo_frame(lay, st, texts, counts, done).view_of())?
+        let d = std.perf.now_ns() - d0
+        draw_ns.push(d)
+        if d > max_draw { max_draw = d }
+        stop = interrupted(sigs)?
+    }
+    for a in 0u64..na { full[a].push(decs[a].finish()) }
+    DemoStats { steps: ag.steps.to_u64(), tokens: st.tokens, step_ns: ag.step_ns.clone(), draw_ns: draw_ns, texts: full, interrupted: stop }
+}
+
+/// Runs the agents of `sufs` on `prefix` with the live pane view, then prints each agent's text
+/// and a timing line (median and max draw time per step) once the screen is restored. Returns
+/// false, and prints nothing more, when Ctrl-C ended the run.
+pub fn run_demo(g: Gpu, m: Model, tok: Tokenizer, prefix: [u32], sufs: Vec<Vec<u32>>, n: u32, ignore_eos: bool) -> bool needs { GpuSys, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
+    let s = demo_screen(g, m, tok, prefix, sufs, n, ignore_eos)?
+    if s.interrupted { return false }
+    let b = std.bytes.Bytes.new()
+    for a in 0u64..s.texts.len() {
+        b.push_str("--- agent $a ---\n")
+        b.push_str(s.texts[a])
+        b.push_str("\n")
+    }
+    write_frame(b.view_of())?
+    let max_draw: u64 = 0
+    for d in s.draw_ns { if d > max_draw { max_draw = d } }
+    std.sys.Stdio.eprintln("demo: ${s.steps} steps, ${s.tokens} tokens, step median ${ms(median_ns(s.step_ns))} ms, draw median ${ms(median_ns(s.draw_ns))} ms, draw max ${ms(max_draw)} ms")
+    true
+}
+
+test "demo_sanitize drops control codes and keeps text" {
+    let v: Vec<u32> = []
+    demo_sanitize("a\tb\u{1B}[2Jc\r\nd\u{7}é\u{301}漢", mut v)
+    assert v == [97u32, 32, 98, 91, 50, 74, 99, 10, 100, 233, 63]
+}
+
+test "demo_wrap word-wraps and keeps the last lines" {
+    let v: Vec<u32> = []
+    demo_sanitize("hello big world\nabcdefghij", mut v)
+    let w = demo_wrap(v, 6, 10)
+    assert w.len() == 5
+    assert w[0] == [104u32, 101, 108, 108, 111]
+    assert w[1] == [98u32, 105, 103]
+    assert w[2] == [119u32, 111, 114, 108, 100]
+    assert w[3] == [97u32, 98, 99, 100, 101, 102]
+    assert w[4] == [103u32, 104, 105, 106]
+    let tail = demo_wrap(v, 6, 2)
+    assert tail.len() == 2
+    assert tail[1] == [103u32, 104, 105, 106]
+    for l in demo_wrap(v, 1, 100) { assert l.len() <= 1 }
+    assert demo_wrap(v, 0, 5).len() == 0
+}
+
+test "demo_layout fits narrow and wide terminals" {
+    let wide = demo_layout(120, 36, 8)
+    assert wide.grid_cols == 4 && wide.grid_rows == 2 && wide.pane_w == 30 && wide.pane_h == 17 && wide.panes
+    let narrow = demo_layout(60, 40, 8)
+    assert narrow.grid_cols == 2 && narrow.grid_rows == 4 && narrow.panes
+    let tiny = demo_layout(8, 4, 8)
+    assert !tiny.panes
+    let one = demo_layout(120, 36, 1)
+    assert one.grid_cols == 1 && one.grid_rows == 1
+}
+
+test "demo_frame stays inside the terminal" {
+    let lay = demo_layout(50, 12, 3)
+    let t: Vec<u32> = []
+    demo_sanitize("some text that is long enough to wrap\n\u{1B}[31mred", mut t)
+    let texts: Vec<Vec<u32>> = [t.clone(), t.clone(), t]
+    let st = DemoStatus { n_agents: 3, prefix_len: 9, step: 1, steps: 4, last_step_ns: 1500000, tokens: 3, decode_ns: 1500000, info: "x" }
+    let f = demo_frame(lay, st, texts, [1u64, 1, 1], [false, true, false])
+    let s = f.to_str()?
+    // Model text keeps its printable bytes but never its ESC.
+    assert !s.contains("\u{1B}[31m")
+    let wide = demo_frame(demo_layout(200, 12, 3), st, texts, [1u64, 1, 1], [false, true, false])
+    let ws = wide.to_str()?
+    assert ws.contains("| 2000.0 tok/s | step 1.5 ms | 1/4 |")
+    for row in s.split("\u{1B}[") {
+        // Each drawn row, minus its escape prefix, fits the 50-column width.
+        let cells: u64 = 0
+        for _c in row.chars() { cells += 1 }
+        assert cells <= 50 + 8
+    }
+    // Panes that fill the terminal exactly are never followed by an erase.
+    let full = demo_frame(demo_layout(120, 36, 3), st, texts, [1u64, 1, 1], [false, true, false])
+    let fs = full.to_str()?
+    assert !fs.contains("\u{1B}[37;1H") && !fs.contains("\u{1B}[J") && !fs.contains("\u{1B}[K")
+    let tiny = demo_frame(demo_layout(8, 4, 3), st, texts, [1u64, 1, 1], [false, false, false])
+    assert tiny.len() > 0
+}
