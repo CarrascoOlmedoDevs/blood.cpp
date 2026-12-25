@@ -1,0 +1,10 @@
+[
+ "\n\nAgent 1 task: name the function that checks for end tokens.\nAnswer:",
+ "\n\nAgent 2 task: explain in one sentence what the shared prefix is used for.\nAnswer:",
+ "\n\nAgent 3 task: list the three end-of-generation token IDs used by Llama 3.\nAnswer:",
+ "\n\nAgent 4 task: describe how T is computed for the eight agents, using the longest suffix and the value of -n.\nAnswer:",
+ "\n\nAgent 5 task: explain what happens to a finished agent row and its tail_len while the other agents keep decoding.\nAnswer:",
+ "\n\nAgent 6 task: review how the Graph struct in src/graph.blood allocates its KV cache buffers on the GPU.\nAnswer:",
+ "\n\nAgent 7: summarize.\nAnswer:",
+ "\n\nAgent 8 task: what goes in docs/blocked if one step takes longer than 41.8 ms on the M4?\nAnswer:"
+]

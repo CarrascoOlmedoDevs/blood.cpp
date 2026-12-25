@@ -1,0 +1,242 @@
+You are one of eight coding agents working together on blood.cpp, an LLM inference engine written in the Blood language with Metal compute shaders for Apple M4. All eight agents share this context. Each agent receives its own task after the shared context. Read the code carefully, answer precisely, and refer to real function names.
+
+## Project plan (excerpt from docs/PLAN.md)
+
+### M5: Eight agents
+
+| Ticket | Files | Work |
+|---|---|---|
+| M5-T | `tests/check_agents.py`, `tests/prompts/shared_3072.txt`, `tests/prompts/suffixes.json`, `tests/expected/agents_3b.json` | The shared text is exactly 3,072 tokens with BOS. The 8 suffixes have 8 to 32 tokens, each a different length. Then frozen |
+| M5-1 | `src/scheduler.blood`, `src/scheduler_tests.blood`, `src/main.blood` | `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [--json]` |
+
+- Prefill the shared text once. At step `s`, agent `a` receives `suffix[a][s]` while it has suffix tokens left, and its own last output after that.
+- Tokenize the shared text and each suffix separately. Add BOS only to the shared text.
+- Stop an agent on token 128001, 128008, or 128009, or at `-n`. A finished row keeps its slot with a frozen `tail_len`, and its output is ignored. With fewer than 8 agents, idle rows copy row 0.
+- `T` is the longest suffix plus `-n`, rounded up to a multiple of 64.
+- Verify: `bash tests/verify.sh m5`. Each agent's 64 tokens must match `llama-server` running that agent alone on shared plus suffix IDs, under the tie rule, with at most 1 of 8 using the tie path.
+- Verify: 8 agents with the same suffix produce 8 identical streams, and swapping two suffixes swaps exactly those two streams.
+- Speed: target 36 ms per step or less. Above 41.8 ms there is no win over llama.cpp's switch, so write BLOCKED with a per-kernel time table.
+
+
+## File: src/metal.blood
+
+```
+/// Typed wrapper over `metal_bridge.m`. The only file that names a `bc_*` symbol.
+namespace bcpp
+
+pub shareable extern service GpuSys {
+    priv fn bc_last_error(mut buf: [u8]) -> u64 = "bc_last_error";
+    priv fn bc_device_open(mut out_dev: u64, mut out_queue: u64) -> i32 = "bc_device_open";
+    priv fn bc_device_info(dev: u64, what: u32) -> u64 = "bc_device_info";
+    priv fn bc_map_file(dev: u64, path: [u8], mut out_buf: u64, mut out_file_len: u64) -> i32 = "bc_map_file";
+    priv fn bc_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = "bc_buffer_new";
+    priv fn bc_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = "bc_buffer_write";
+    priv fn bc_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = "bc_buffer_read";
+    priv fn bc_library_new(dev: u64, mut out_lib: u64) -> i32 = "bc_library_new";
+    priv fn bc_pipeline_new(dev: u64, lib: u64, name: [u8], consts: [u32], mut out_pipe: u64) -> i32 = "bc_pipeline_new";
+    priv fn bc_pipeline_info(pipe: u64, what: u32) -> u64 = "bc_pipeline_info";
+    priv fn bc_residency_new(dev: u64, queue: u64, bufs: [u64], mut out_set: u64) -> i32 = "bc_residency_new";
+    priv fn bc_cb_begin(queue: u64, mut out_cb: u64, mut out_enc: u64) -> i32 = "bc_cb_begin";
+    priv fn bc_enc_pipeline(enc: u64, pipe: u64) -> i32 = "bc_enc_pipeline";
+    priv fn bc_enc_buffer(enc: u64, index: u32, buf: u64, off: u64) -> i32 = "bc_enc_buffer";
+    priv fn bc_enc_u32s(enc: u64, index: u32, src: [u32]) -> i32 = "bc_enc_u32s";
+    priv fn bc_enc_threadgroup_mem(enc: u64, index: u32, bytes: u64) -> i32 = "bc_enc_threadgroup_mem";
+    priv fn bc_enc_dispatch(enc: u64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) -> i32 = "bc_enc_dispatch";
+    priv fn bc_enc_barrier(enc: u64) -> i32 = "bc_enc_barrier";
+    priv fn bc_cb_commit(cb: u64, enc: u64) -> i32 = "bc_cb_commit";
+    priv fn bc_cb_wait(cb: u64, mut out_t0: u64, mut out_t1: u64) -> i32 = "bc_cb_wait";
+    priv fn bc_release(handle: u64) = "bc_release";
+}
+
+pub struct GpuError { pub message: str }
+
+@derive(Copy)
+pub struct Buf { priv raw: u64 }
+
+@derive(Copy)
+pub struct Pipe { priv raw: u64 }
+
+@derive(Copy)
+pub struct Gpu {
+    priv dev: u64
+    priv queue: u64
+    priv lib: u64
+}
+
+@derive(Copy)
+pub struct Enc {
+    priv cb: u64
+    priv enc: u64
+}
+
+@derive(Copy)
+pub struct GpuSpan {
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+priv fn check(rc: i32) needs { GpuSys } fails { GpuError } {
+    if rc != 0 {
+        let raw: [u8; 2048] = [0; 2048]
+        let n = GpuSys.bc_last_error(mut raw)
+        let text = std.text.from_utf8_slice(raw[0..n]) catch { std.Malformed { .. } => "unreadable Metal error" }
+        fail GpuError { message: text }
+    }
+}
+
+pub fn Gpu.open() -> Gpu needs { GpuSys } fails { GpuError } {
+    let dev: u64 = 0
+    let queue: u64 = 0
+    check(GpuSys.bc_device_open(mut dev, mut queue))?
+    let lib: u64 = 0
+    check(GpuSys.bc_library_new(dev, mut lib))?
+    Gpu { dev: dev, queue: queue, lib: lib }
+}
+
+pub fn Gpu.info(g: Gpu, what: u32) -> u64 needs { GpuSys } { GpuSys.bc_device_info(g.dev, what) }
+
+pub fn Gpu.map_file(g: Gpu, path: str, mut file_len: u64) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: u64 = 0
+    check(GpuSys.bc_map_file(g.dev, path, mut raw, mut file_len))?
+    Buf { raw: raw }
+}
+
+pub fn Gpu.buffer(g: Gpu, len: u64) -> Buf needs { GpuSys } fails { GpuError } {
+    let raw: u64 = 0
+    check(GpuSys.bc_buffer_new(g.dev, len, mut raw))?
+    Buf { raw: raw }
+}
+
+pub fn Gpu.pipeline(g: Gpu, name: str, consts: [u32]) -> Pipe needs { GpuSys } fails { GpuError } {
+    let raw: u64 = 0
+    check(GpuSys.bc_pipeline_new(g.dev, g.lib, name, consts, mut raw))?
+    Pipe { raw: raw }
+}
+
+pub fn Gpu.resident(g: Gpu, bufs: [Buf]) needs { GpuSys } fails { GpuError } {
+    let raws: Vec<u64> = [b.raw for b in bufs]
+    let set: u64 = 0
+    check(GpuSys.bc_residency_new(g.dev, g.queue, raws, mut set))?
+}
+
+pub fn Gpu.begin(g: Gpu) -> Enc needs { GpuSys } fails { GpuError } {
+    let cb: u64 = 0
+    let enc: u64 = 0
+    check(GpuSys.bc_cb_begin(g.queue, mut cb, mut enc))?
+    Enc { cb: cb, enc: enc }
+}
+
+pub fn Buf.write(b: Buf, off: u64, src: [u8]) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_buffer_write(b.raw, off, src))?
+}
+
+pub fn Buf.read(b: Buf, off: u64, mut dst: [u8]) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_buffer_read(b.raw, off, mut dst))?
+}
+
+pub fn Enc.pipe(e: Enc, p: Pipe) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_enc_pipeline(e.enc, p.raw))? }
+
+pub fn Enc.buf(e: Enc, index: u32, b: Buf, off: u64) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_enc_buffer(e.enc, index, b.raw, off))?
+}
+
+pub fn Enc.params(e: Enc, index: u32, words: [u32]) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_enc_u32s(e.enc, index, words))?
+}
+
+pub fn Enc.dispatch(e: Enc, groups: [u32; 3], threads: [u32; 3]) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_enc_dispatch(e.enc, groups[0], groups[1], groups[2], threads[0], threads[1], threads[2]))?
+}
+
+pub fn Enc.barrier(e: Enc) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_enc_barrier(e.enc))? }
+
+pub fn Enc.submit(e: Enc) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_cb_commit(e.cb, e.enc))? }
+
+pub fn Enc.wait(e: Enc) -> GpuSpan needs { GpuSys } fails { GpuError } {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    check(GpuSys.bc_cb_wait(e.cb, mut t0, mut t1))?
+    GpuSpan { start_ns: t0, end_ns: t1 }
+}
+```
+
+## File: src/graph.blood
+
+```
+/// The model graph: prefill into the shared KV cache, and the decode step for `n_rows` rows.
+/// Every buffer is made once in `Graph.open`; prefill and decode only write small inputs.
+namespace bcpp
+
+/// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.
+pub const PREFILL_CHUNK: u32 = 512
+
+/// Engine state for one model. `max_prefix` is the shared KV capacity P, `max_tail` the
+/// private tail capacity T, `max_agents` the agent count A (PLAN.md 4.3).
+pub struct Graph {
+    pub config: Config
+    pub max_prefix: u32
+    pub max_tail: u32
+    pub max_agents: u32
+    /// Tokens now in the shared KV cache.
+    pub prefix_len: u32
+    /// GPU time of the last command buffer, in nanoseconds.
+    pub last_gpu_ns: u64
+    priv g: Gpu
+    priv w: Buf
+    priv layers: Vec<Layer>
+    priv token_embd: TensorRef
+    priv output_norm: TensorRef
+    priv output: TensorRef
+    /// Rows of the decode kernels: 1, or 8 when `max_agents > 1`.
+    priv rows: u32
+    /// Capacities as allocated: at least 1.
+    priv cap_p: u32
+    priv cap_t: u32
+    priv shape: Shape
+    priv ops: OpsPipes
+    priv attn: AttnPipes
+    priv tail: AttnTailPipes
+    priv mm: MatmulPipes
+    priv mm_pre: MatmulPrePipes
+    priv inv_freq: Buf
+    priv shared_k: Buf
+    priv shared_v: Buf
+    priv tail_k: Buf
+    priv tail_v: Buf
+    priv x: Buf
+    priv xn: Buf
+    priv q: Buf
+    priv qr: Buf
+    priv k: Buf
+    priv v: Buf
+    priv att: Buf
+    priv o: Buf
+    priv gate: Buf
+    priv up: Buf
+    priv act: Buf
+    priv logits: Buf
+    priv part_o: Buf
+    priv part_ms: Buf
+    priv tokens: Buf
+    priv pos: Buf
+    priv row_base: Buf
+    priv tail_len: Buf
+    priv argmax: Buf
+    /// Reused host bytes for the small input buffers.
+    priv io: Vec<u8>
+}
+
+/// What `Graph.debug_forward` returns for `tokens` of length `n`.
+pub struct DebugOut {
+    /// f32 [n, n_embd]: the hidden state after layer 0's second residual add, one row per token.
+    pub layer0: Vec<f32>
+    /// f32 [n_vocab]: logits for the last token.
+    pub logits: Vec<f32>
+}
+
+/// End-of-generation tokens of Llama 3.
+pub fn is_eog(t: u32) -> bool { t == 128001 || t == 128008 || t == 128009 }
+
+```
+
+End of the shared context.
