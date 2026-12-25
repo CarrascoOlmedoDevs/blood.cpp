@@ -62,8 +62,9 @@ KERNEL gate(float *g,const float *u){
     int i=blockIdx.x*256+threadIdx.x;
     g[i]=u[i]*g[i]/(1+expf(-g[i]));
 }
-KERNEL rope(float *q,const float *k,const float *v,H *cache,int pos,int slot){
+KERNEL rope(float *q,const float *k,const float *v,H *cache,int pos,int slot,int tail){
     int i=threadIdx.x*2,h=blockIdx.x,b=blockIdx.y;
+    if(!tail)pos+=b;
     float c,s;
     sincosf(pos*powf(10000.f,-i/64.f),&s,&c);
     q+=b*2048+h*64+i;

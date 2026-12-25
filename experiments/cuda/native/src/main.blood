@@ -2,6 +2,8 @@ namespace ndcuda
 
 priv extern service Device {
     priv fn open(path: [u8], slots: u32) -> i32 = "nd_open";
+    priv fn chunk() -> u32 = "nd_chunk";
+    priv fn decoding() = "nd_decoding";
     priv fn token(i: u32, id: u32) = "nd_token";
     priv fn embed(b: u32) = "nd_embed";
     priv fn norm(w: u32) = "nd_norm";
@@ -49,10 +51,15 @@ priv fn run(a: Vec<str>) -> u8 needs { Device, std.sys.Stdio } {
     for i in 5u64..a.len() { if number(a[i])>=32000 { return 5 } }
     let rc=Device.open(a[0],p+n*b)
     if rc!=0 { std.sys.Stdio.eprintln("GGUF open failed $rc"); return 6 }
-    for i in 0u32..p {
-        Device.token(0,number(a[5+i.to_u64()]))
-        forward(1,i+1,0,1)
+    let chunk=Device.chunk()
+    let begin=0u32
+    while begin<p {
+        let size=if p-begin<chunk { p-begin } else { chunk }
+        for i in 0u32..size { Device.token(i,number(a[5+(begin+i).to_u64()])) }
+        begin+=size
+        forward(size,begin,0,1)
     }
+    Device.decoding()
     let seed=number(a[a.len()-1])
     for i in 0u32..b {
         Device.token(i,if a[4]!="same" { (seed+i)%32000 } else { seed })

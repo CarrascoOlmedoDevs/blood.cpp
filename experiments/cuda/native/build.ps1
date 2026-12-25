@@ -10,7 +10,9 @@ try {
     & "$Venv/Scripts/python.exe" prepare.py $Model
     if($LASTEXITCODE){throw "CUDA validation failed"}
     New-Item -ItemType Directory -Path $work | Out-Null
-    Copy-Item -Path src,package.blood,bridge.c,build -Destination $work -Recurse
+    Copy-Item -Path src,package.blood,bridge.c -Destination $work -Recurse
+    New-Item -ItemType Directory "$work/build" | Out-Null
+    Copy-Item build/weights.h "$work/build"
     Copy-Item "$rt/include" "$work/cuda_headers" -Recurse
     Copy-Item "$rt/lib/x64/cuda.lib" $work
     Set-Location $work

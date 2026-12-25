@@ -12,8 +12,27 @@
 typedef CUdeviceptr Ptr;
 static Ptr weights,cache,buf[12];
 static CUfunction grouped,embed,rms,mm,gate,rope,attend;
-static int B,capacity,reuse;
-static LARGE_INTEGER clock_start,frequency;
+static int B,capacity,reuse=1;
+static int parallel,decoding;
+static LARGE_INTEGER pp_start,clock_start,frequency;
+static int enabled(const char *key){
+    const char *v=getenv(key);
+    return v && !strcmp(v,"1");
+}
+int nd_chunk(void){
+    parallel=enabled("BF_PREFILL");
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&pp_start);
+    return parallel?64:1;
+}
+void nd_decoding(void){
+    LARGE_INTEGER now;
+    CHECK(cuCtxSynchronize());
+    QueryPerformanceCounter(&now);
+    printf("prefill_ms %.6f\n",1000.0*(now.QuadPart-pp_start.QuadPart)/frequency.QuadPart);
+    decoding=1;
+}
+
 
 static CUmodule mod;
 #define FN(f) CHECK(cuModuleGetFunction(&f,mod,#f))
@@ -43,17 +62,17 @@ int nd_open(const unsigned char *path,uint64_t len,int slots){
     CHECK(cuMemcpyHtoD(weights,bytes,size));
     free(bytes);
     CHECK(cuMemAlloc(&cache,22ull*slots*1024));
-    for(int i=0;i<12;i++) CHECK(cuMemAlloc(&buf[i],16*(i==10?32000:5632)*4));
+    for(int i=0;i<12;i++) CHECK(cuMemAlloc(&buf[i],(i==10?16*32000:64*5632)*4));
 
     return 0;
 }
-static int ids[16];
+static int ids[64];
 void nd_token(int i,int id){
-    if((unsigned)i>=16||(unsigned)id>=32000)exit(3);
+    if((unsigned)i>=64||(unsigned)id>=32000)exit(3);
     ids[i]=id;
 }
 void nd_embed(int b){
-    if(b!=1&&b!=8&&b!=16)exit(4);
+    if(b<1||b>(decoding?16:64))exit(4);
     B=b;
     CHECK(cuMemcpyHtoD(buf[11],ids,b*4));
     Ptr w=weights+offset[0];
@@ -65,18 +84,19 @@ void nd_norm(int weight){
 }
 void nd_mm(int weight,int src,int dst,int n,int rows,int add){
     Ptr w=weights+offset[weight];
-    if(B>=8&&reuse&&rows!=32000){RUN(grouped,rows/8,B/8,256,&w,&buf[src],&buf[dst],&n,&rows,&add);return;}
+    if(B%8==0&&reuse&&rows!=32000){RUN(grouped,rows/8,B/8,256,&w,&buf[src],&buf[dst],&n,&rows,&add);return;}
     RUN(mm,rows/8,B,256,&w,&buf[src],&buf[dst],&n,&rows,&add);
 }
 void nd_gate(void){
     RUN(gate,22*B,1,256,&buf[6],&buf[7]);
 }
 void nd_attn(int layer,int p,int t,int group){
-    int pos=p+t-1,slot=t?p+(t-1)*B:p-1;
+    int pos=t?p+t-1:p-B,slot=t?p+(t-1)*B:p-B;
     if(pos<0||pos>=2048||slot+B>capacity||group<1||group>4||B%group)exit(5);
     Ptr kv=cache+1024ull*layer*capacity;
-    RUN(rope,32,B,32,&buf[2],&buf[3],&buf[4],&kv,&pos,&slot);
-    RUN(attend,B/group,4,256*group,&buf[2],&kv,&buf[5],&p,&t,&B);
+    RUN(rope,32,B,32,&buf[2],&buf[3],&buf[4],&kv,&pos,&slot,&t);
+    int causal=!decoding;
+    RUN(attend,B/group,4,256*group,&buf[2],&kv,&buf[5],&p,&t,&B,&causal);
 }
 static float logits[16*32000];
 void nd_read(void){
