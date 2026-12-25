@@ -21,7 +21,8 @@ BASE = "bench/baseline/llama-b13707"
 BLOOD = "./blood_cpp"
 SHARED = "tests/prompts/shared_3072.txt"
 ENGINES = ["blood_cpp", "llama_default", "llama_no_kv_rows"]
-SUFFIXES_1TOK = [" A", " B", " C", " D", " E", " F", " G", " H"]
+SUFFIXES_1TOK = [" A", " B", " C", " D", " E", " F", " G", " H",
+                 " I", " J", " K", " L", " M", " N", " O", " P"]
 
 
 def run(cmd, env_extra=None, timed=False):
@@ -96,23 +97,23 @@ def make_prompt(model, n_tokens, tmp):
     sys.exit(f"FAIL: could not build an exact {n_tokens}-token prompt")
 
 
-def agents_once(engine, model, prompts, P, ntg, tmp, timed=False):
+def agents_once(engine, model, prompts, P, ntg, tmp, npl=8, timed=False):
     if engine == "blood_cpp":
-        sfx = os.path.join(tmp, "suffixes_1tok.json")
-        json.dump(SUFFIXES_1TOK, open(sfx, "w"))
+        sfx = os.path.join(tmp, f"suffixes_1tok_{npl}.json")
+        json.dump(SUFFIXES_1TOK[:npl], open(sfx, "w"))
         out, _, rss = run([BLOOD, "agents", model, "--prefix", prompts[P], "--suffixes", sfx,
                            "-n", str(ntg), "--ignore-eos", "--json"], timed=timed)
         j = last_json(out)
-        if j.get("prefix_len") != P or j.get("suffix_lens") != [1] * 8:
+        if j.get("prefix_len") != P or j.get("suffix_lens") != [1] * npl:
             sys.exit(f"FAIL: blood_cpp agents shape mismatch: prefix_len={j.get('prefix_len')} suffix_lens={j.get('suffix_lens')}")
         if any(len(t) != ntg for t in j["tokens"]):
             sys.exit("FAIL: blood_cpp agents did not decode -n tokens for every agent")
         res = {"step_ms": j["step_ms"], "step_gpu_ms": j["step_gpu_ms"], "steps": j["steps"],
-               "agg_tok_s": 8000.0 / j["step_ms"], "prefill_tok_s": P * 1000.0 / j["prefill_ms"]}
+               "agg_tok_s": (npl * 1000.0) / j["step_ms"], "prefill_tok_s": P * 1000.0 / j["prefill_ms"]}
     else:
         out, _, rss = run([f"{BASE}/llama-batched-bench", "-m", model, "-ngl", "99", "-fa", "on", "-c", "8192",
                            "-b", "2048", "-ub", "512", "-kvu", "-pps", "-npp", str(P), "-ntg", str(ntg),
-                           "-npl", "8", "--output-format", "jsonl"], env_extra=env_for(engine), timed=timed)
+                           "-npl", str(npl), "--output-format", "jsonl"], env_extra=env_for(engine), timed=timed)
         j = last_json(out)
         res = {"step_ms": 1000.0 * j["t_tg"] / j["tg"], "agg_tok_s": j["speed_tg"], "prefill_tok_s": j["speed_pp"]}
     if timed:
@@ -237,7 +238,12 @@ def one_round(order, model, prompts, cfg, tmp, rest):
             if not first:
                 time.sleep(rest)
             first = False
-            sample[e][f"agents8_{P}"] = agents_once(e, model, prompts, P, cfg["ntg"], tmp, timed=(P == cfg["rss_len"]))
+            sample[e][f"agents8_{P}"] = agents_once(e, model, prompts, P, cfg["ntg"], tmp, npl=8, timed=(P == cfg["rss_len"]))
+        for P in cfg.get("agent16_lens", []):
+            if not first:
+                time.sleep(rest)
+            first = False
+            sample[e][f"agents16_{P}"] = agents_once(e, model, prompts, P, cfg["ntg"], tmp, npl=16, timed=False)
         time.sleep(rest)
         sample[e]["single"] = single_once(e, model, prompts, cfg["single_lens"], cfg["single_ntg"])
         if cfg["ttft"]:
@@ -271,10 +277,10 @@ def main():
     a = ap.parse_args()
 
     if a.quick:
-        cfg = {"agent_lens": [1024], "ntg": 16, "rss_len": None, "single_lens": [512], "single_ntg": 16, "ttft": False}
+        cfg = {"agent_lens": [1024], "agent16_lens": [], "ntg": 16, "rss_len": None, "single_lens": [512], "single_ntg": 16, "ttft": False}
         rounds, rest, out = 1, 0.0, a.out or "bench/results/quick.json"
     else:
-        cfg = {"agent_lens": [1024, 3072, 4096], "ntg": 64, "rss_len": 3072, "single_lens": [512, 3072],
+        cfg = {"agent_lens": [1024, 3072, 4096], "agent16_lens": [3072], "ntg": 64, "rss_len": 3072, "single_lens": [512, 3072],
                "single_ntg": 64, "ttft": True}
         rounds, rest = a.rounds, a.rest
         out = a.out or f"bench/results/bench_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
@@ -284,7 +290,7 @@ def main():
             sys.exit(f"FAIL: missing {p}")
 
     with tempfile.TemporaryDirectory() as tmp:
-        lens = sorted(set(cfg["agent_lens"] + cfg["single_lens"]))
+        lens = sorted(set(cfg["agent_lens"] + cfg.get("agent16_lens", []) + cfg["single_lens"]))
         prompts = {P: make_prompt(a.model, P, tmp) for P in lens}
         short = os.path.join(tmp, "short.txt")
         open(short, "w").write("Hello there")
