@@ -12,7 +12,8 @@
 typedef CUdeviceptr Ptr;
 static Ptr weights,cache,buf[12];
 static CUfunction greedy,vocab8,tensor,grouped,embed,rms,mm,gate,rope,attend;
-static int B,capacity,reuse=1;
+static int B,capacity,reuse=1,packed;
+static CUfunction interleave,p8x16,p4x8,p8x1,d2x8;
 static int fast_output,tensor_decode,tensor_prompt,parallel,decoding,graph_mode,step;
 static CUstream stream;
 static CUgraph graph;
@@ -69,6 +70,25 @@ int nd_open(const unsigned char *path,uint64_t len,int slots){
     CHECK(cuMemAlloc(&weights,size));
     CHECK(cuMemcpyHtoD(weights,bytes,size));
     free(bytes);
+    packed=enabled("BF_Q4");
+    if(packed){
+        if(enabled("BF_TENSOR")||enabled("BF_TENSOR_PP"))return 7;
+        FN(interleave);FN(p8x16);FN(p4x8);FN(p8x1);FN(d2x8);
+        // Only mutate the device copy of the hash-pinned TinyLlama model.
+        Ptr tmp;
+        CHECK(cuMemAlloc(&tmp,5632*2048/32*18));
+        for(int layer=0;layer<22;layer++){
+            const int projections[]={1,4,6,7,8};
+            for(int j=0;j<5;j++){
+                int k=projections[j], n=k==8?5632:2048;
+                int rows=(k==6||k==7)?5632:2048;
+                Ptr w=weights+offset[3+9*layer+k];
+                RUN(interleave,n*rows/8/256,1,256,&w,&tmp,&n);
+                CHECK(cuMemcpyDtoD(w,tmp,n*rows/32*18));
+            }
+        }
+        CHECK(cuMemFree(tmp));
+    }
     CHECK(cuMemAlloc(&cache,22ull*slots*1024));
     for(int i=0;i<12;i++) CHECK(cuMemAlloc(&buf[i],(i==10?16*32000:64*5632)*4));
 
@@ -101,6 +121,16 @@ void nd_norm(int weight){
 void nd_mm(int weight,int src,int dst,int n,int rows,int add){
     if(replay)return;
     Ptr w=weights+offset[weight];
+    if(packed&&rows!=32000){
+        if(rows==256){
+            if(B%8==0){RUN(d2x8,rows/8,B/8,128,&w,&buf[src],&buf[dst],&n,&rows,&add);return;}
+        }else{
+            if(B%16==0){RUN(p8x16,rows/32,B/16,128,&w,&buf[src],&buf[dst],&n,&rows,&add);}
+            else if(B%8==0){RUN(p4x8,rows/8,B/8,64,&w,&buf[src],&buf[dst],&n,&rows,&add);}
+            else {RUN(p8x1,rows/16,B,64,&w,&buf[src],&buf[dst],&n,&rows,&add);}
+            return;
+        }
+    }
     if(fast_output&&rows==32000&&B%8==0){
         RUN(vocab8,4000,B/8,256,&w,&buf[src],&buf[dst]);
         return;

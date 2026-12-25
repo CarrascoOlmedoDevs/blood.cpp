@@ -12,7 +12,7 @@ if os.name=='nt':
 import cupy as cp
 from cupy.cuda.compiler import compile_using_nvrtc
 sha='da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556'
-src=Path('ops.cu').read_text()+'\n'+Path('attention.cu').read_text()+'\n'+Path('grouped.cu').read_text()+'\n'+Path('tensor.cu').read_text()+'\n'+Path('output.cu').read_text()
+src=Path('ops.cu').read_text()+'\n'+Path('attention.cu').read_text()+'\n'+Path('grouped.cu').read_text()+'\n'+Path('tensor.cu').read_text()+'\n'+Path('output.cu').read_text()+'\n'+Path('q4lab.cu').read_text()
 def prepare(path):
     with open(path,'rb') as f:
         if hashlib.file_digest(f,'sha256').hexdigest()!=sha: raise ValueError('Wrong GGUF')
