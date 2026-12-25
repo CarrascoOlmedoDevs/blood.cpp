@@ -1,6 +1,19 @@
+/// Gate 0 harness. Never shipped.
+///   gate0_run MODEL              map probe
+///   gate0_run attn DIR OUT       shared-prefix attention, 28 layers, 8 agents
+///   gate0_run mm MODEL DIR OUT   every 2-D weight of the model, 8 rows
 namespace gate0
 
-priv fn run(path: str) needs { bcpp.GpuSys, std.sys.Stdio } fails { bcpp.GpuError } {
+priv const STEPS: u64 = 25
+priv const WARMUP: u64 = 5
+priv const LAYERS: u32 = 28
+priv const ROWS: u32 = 8
+priv const PREFIX: u32 = 3072
+
+@derive(Copy)
+priv struct Named { t: bcpp.TensorRef, out_off: u64 }
+
+priv fn probe(path: str) needs { bcpp.GpuSys, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
     let file_len: u64 = 0
     let model = g.map_file(path, mut file_len)?
@@ -13,11 +26,163 @@ priv fn run(path: str) needs { bcpp.GpuSys, std.sys.Stdio } fails { bcpp.GpuErro
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+/// "12.345" from nanoseconds.
+priv fn ms(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac"
+}
+
+priv fn report(times: Vec<u64>) needs { std.sys.Stdio } {
+    let kept = times.slice(WARMUP, STEPS)
+    kept.sort()
+    let n = kept.len()
+    let median = (kept[n / 2 - 1] + kept[n / 2]) / 2
+    std.sys.Stdio.eprintln("median_ms ${ms(median)} best_ms ${ms(kept[0])}")
+}
+
+priv fn nan_fill(b: bcpp.Buf, len: u64) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let bytes: Vec<u8> = []
+    for _i in 0u64..(len / 4) { bytes.push_u32_le(0x7FC00000u32) }
+    b.write(0, bytes)?
+}
+
+priv fn save(b: bcpp.Buf, len: u64, path: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(0, mut bytes)?
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail bcpp.GpuError { message: "cannot write $path" } }
+}
+
+priv fn attn(dir: str, out_path: str) needs { bcpp.GpuSys, std.sys.Stdio, std.sys.Fs } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let s = bcpp.Shape { rows: ROWS, heads: 24, kv_heads: 8, head_dim: 128, chunk: bcpp.PREFIX_CHUNK }
+    let n: u64 = 0
+    let q = g.map_file("$dir/attn_q.bin", mut n)?
+    let k = g.map_file("$dir/attn_k.bin", mut n)?
+    let v = g.map_file("$dir/attn_v.bin", mut n)?
+    let parts = (PREFIX + s.chunk - 1) / s.chunk
+    let bhd = s.rows.to_u64() * s.heads.to_u64() * s.head_dim.to_u64()
+    let part_o = g.buffer(parts.to_u64() * bhd * 4)?
+    let part_ms = g.buffer(parts.to_u64() * s.rows.to_u64() * s.heads.to_u64() * 8)?
+    let out_len = LAYERS.to_u64() * bhd * 4
+    let out = g.buffer(out_len)?
+    g.resident([q, k, v, part_o, part_ms, out])?
+    let pipes = bcpp.AttnPipes.open(g, s)?
+    let a = bcpp.AttnParams {
+        prefix_len: PREFIX, prefix_cap: PREFIX, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: parts, n_parts: parts,
+        scale: 1.0f32 / std.f32.sqrt(s.head_dim.to_f32()), pos0: 0,
+    }
+    let kv_layer = 2 * s.kv_heads.to_u64() * PREFIX.to_u64() * s.head_dim.to_u64()
+    let times: Vec<u64> = []
+    for step in 0u64..STEPS {
+        if step == STEPS - 1 { nan_fill(out, out_len)? }
+        let e = g.begin()?
+        for l in 0u64..LAYERS.to_u64() {
+            let po = bcpp.At { buf: part_o, off: 0 }
+            let pm = bcpp.At { buf: part_ms, off: 0 }
+            pipes.enc_prefix(e, s, a, bcpp.At { buf: q, off: l * bhd * 4 }, bcpp.At { buf: k, off: l * kv_layer }, bcpp.At { buf: v, off: l * kv_layer }, po, pm)?
+            e.barrier()?
+            pipes.enc_merge(e, s, a, po, pm, bcpp.At { buf: out, off: l * bhd * 4 })?
+            e.barrier()?
+        }
+        e.submit()?
+        let span = e.wait()?
+        times.push(span.end_ns - span.start_ns)
+    }
+    save(out, out_len, out_path)?
+    report(times)
+}
+
+priv fn find(list: Vec<str>, name: str) -> u64 fails { bcpp.GpuError } {
+    for i in 0u64..list.len() { if list[i] == name { return i } }
+    fail bcpp.GpuError { message: "missing tensor $name" }
+}
+
+priv fn mm(path: str, dir: str, out_path: str) needs { bcpp.GpuSys, std.sys.Stdio, std.sys.Fs } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let file_len: u64 = 0
+    let model = g.map_file(path, mut file_len)?
+    let size: u64 = 16 * 1024 * 1024
+    let head: Vec<u8> = []
+    let info = loop (size: u64 = size) {
+        let take = if size < file_len { size } else { file_len }
+        head = Vec.filled(take, 0u8)
+        model.read(0, mut head)?
+        let got = gguf.inspect(head, file_len)
+        if got.status == gguf.Status.NeedMoreBytes && take < file_len { continue(size * 2) }
+        break got
+    }
+    if !info.is_ok() { fail bcpp.GpuError { message: "bad gguf header: ${info.status}" } }
+    // 2-D weights in GGUF order, with their slice of the output.
+    let names: Vec<str> = []
+    let refs: Vec<Named> = []
+    let out_len: u64 = 0
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        if t.n_dims == 2 {
+            let name = t.name.to_str(head) ?? ""
+            let n_out = t.dims[1]
+            let r = bcpp.TensorRef { off: info.data_offset + t.offset, ggml_type: t.elem_type, n_in: t.dims[0].to_u32(), n_out: n_out.to_u32(), row_bytes: (t.byte_len / n_out).to_u32() }
+            names.push(name)
+            refs.push(Named { t: r, out_off: out_len })
+            out_len += ROWS.to_u64() * n_out * 4
+        }
+    }
+    let n: u64 = 0
+    let x3 = g.map_file("$dir/mm_x_3072.bin", mut n)?
+    let x8 = g.map_file("$dir/mm_x_8192.bin", mut n)?
+    let out = g.buffer(out_len)?
+    g.resident([model, x3, x8, out])?
+    let s = bcpp.Shape { rows: ROWS, heads: 24, kv_heads: 8, head_dim: 128, chunk: bcpp.PREFIX_CHUNK }
+    let pipes = bcpp.MatmulPipes.open(g, s)?
+    // Dispatch groups in run order; each inner Vec ends with a barrier.
+    let groups: Vec<Vec<u64>> = []
+    for l in 0u32..LAYERS {
+        let b = "blk.$l."
+        groups.push([find(names, "${b}attn_q.weight")?, find(names, "${b}attn_k.weight")?, find(names, "${b}attn_v.weight")?])
+        groups.push([find(names, "${b}attn_output.weight")?])
+        groups.push([find(names, "${b}ffn_gate.weight")?, find(names, "${b}ffn_up.weight")?])
+        groups.push([find(names, "${b}ffn_down.weight")?])
+    }
+    groups.push([find(names, "token_embd.weight")?])
+    let used: u64 = 0
+    for grp in groups { used += grp.len() }
+    if used != refs.len() { fail bcpp.GpuError { message: "groups cover $used of ${refs.len()} 2-D weights" } }
+    let times: Vec<u64> = []
+    for step in 0u64..STEPS {
+        if step == STEPS - 1 { nan_fill(out, out_len)? }
+        let e = g.begin()?
+        for grp in groups {
+            for i in grp {
+                let r = refs[i]
+                let x = if r.t.n_in == 3072 { x3 } else if r.t.n_in == 8192 { x8 } else { fail bcpp.GpuError { message: "no input for n_in ${r.t.n_in}" } }
+                pipes.enc(e, model, r.t, bcpp.At { buf: x, off: 0 }, bcpp.At { buf: out, off: r.out_off }, ROWS)?
+            }
+            e.barrier()?
+        }
+        e.submit()?
+        let span = e.wait()?
+        times.push(span.end_ns - span.start_ns)
+    }
+    save(out, out_len, out_path)?
+    report(times)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     provide { bcpp.GpuSys } {
         let ok = try {
-            run(args[0])?
+            if args.len() == 3 && args[0] == "attn" {
+                attn(args[1], args[2])?
+            } else if args.len() == 4 && args[0] == "mm" {
+                mm(args[1], args[2], args[3])?
+            } else if args.len() == 1 {
+                probe(args[0])?
+            } else {
+                fail bcpp.GpuError { message: "usage: gate0_run MODEL | attn DIR OUT | mm MODEL DIR OUT" }
+            }
             true
         } catch {
             bcpp.GpuError { message } => {
