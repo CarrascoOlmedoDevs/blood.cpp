@@ -1,8 +1,14 @@
 /// Encoders for the quantized matrix kernels.
 namespace bcpp
 
+/// Output columns per threadgroup. Matches `MM_OUT` in `matmul_dec.metal`.
+priv const MM_OUT: u32 = 16
+
+/// The kernels split `n_in` evenly over threads, in runs of this many weights.
+priv const MM_IN: u32 = 1024
+
 @derive(Copy)
-pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe }
+pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv rows: u32 }
 
 pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
     let r = s.rows
@@ -10,6 +16,7 @@ pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails 
         q4_0: g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?,
         q4_1: g.pipeline("mul_mm_dec_q4_1_r$r", s.consts())?,
         q6_k: g.pipeline("mul_mm_dec_q6_K_r$r", s.consts())?,
+        rows: r,
     }
 }
 
@@ -20,10 +27,16 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         14 => p.q6_k
         _ => fail GpuError { message: "unsupported weight type ${t.ggml_type}" }
     }
+    if n_rows != p.rows { fail GpuError { message: "matmul built for ${p.rows} rows, got $n_rows" } }
+    if t.n_in % MM_IN != 0 || t.n_out % MM_OUT != 0 {
+        fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" }
+    }
+    // Threads per threadgroup: 32 per simdgroup, and the simdgroup counts of `matmul_dec.metal`.
+    let threads = if n_rows == 1 { 128u32 } else if t.ggml_type == 14 { 256u32 } else { 512u32 }
     e.pipe(pipe)?
     e.buf(0, w, t.off)?
     e.buf(1, x.buf, x.off)?
     e.buf(2, y.buf, y.off)?
     e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
-    e.dispatch([(t.n_out + 63) / 64, 1u32, 1u32], [128u32, 1u32, 1u32])?
+    e.dispatch([t.n_out / MM_OUT, 1u32, 1u32], [threads, 1u32, 1u32])?
 }
