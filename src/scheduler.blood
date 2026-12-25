@@ -1,0 +1,138 @@
+/// Up to 8 agents that share one prefilled prefix (PLAN.md section 7, M5). The prefix is
+/// prefilled once; each agent's private suffix and then its own outputs go through the 8-row
+/// decode step, one token per step. `Agents.step` runs one step, so a caller can drive it.
+namespace bcpp
+
+/// Scheduler state. `generated[a]` holds agent `a`'s tokens so far, and `done[a]` says it stopped.
+pub struct Agents {
+    pub n_agents: u32
+    pub prefix_len: u32
+    pub max_tokens: u32
+    pub ignore_eos: bool
+    pub suffixes: Vec<Vec<u32>>
+    pub generated: Vec<Vec<u32>>
+    pub done: Vec<bool>
+    /// Decode steps run so far.
+    pub steps: u32
+    /// Wall time of the prefix prefill, in nanoseconds.
+    pub prefill_ns: u64
+    /// Wall time of each decode step, in nanoseconds.
+    pub step_ns: Vec<u64>
+    /// GPU time of each decode step, in nanoseconds.
+    pub step_gpu_ns: Vec<u64>
+    /// What each row fed on its last live step; a finished row repeats it with its tail frozen.
+    priv feed_tok: Vec<u32>
+    priv feed_pos: Vec<u32>
+    priv feed_tail: Vec<u32>
+    priv gr: Graph
+}
+
+/// Tail capacity T: the longest suffix plus `max_tokens`, rounded up to a multiple of 64.
+pub fn tail_cap(max_suffix: u32, max_tokens: u32) -> u32 { ((max_suffix + max_tokens + 63) / 64) * 64 }
+
+/// Parses a JSON array of strings, such as the `--suffixes` file.
+pub fn parse_suffixes_json(text: str) -> Vec<str> fails { GpuError } {
+    let v: Vec<str> = try { std.json.decode(text)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "suffixes must be a JSON array of strings" }
+    }
+    v
+}
+
+/// Opens the graph for these agents and prefills `prefix_ids` (BOS first) once.
+/// Each `suffixes[a]` has no BOS and at least one token.
+pub fn Agents.open(g: Gpu, m: Model, prefix_ids: [u32], suffixes: Vec<Vec<u32>>, max_tokens: u32, ignore_eos: bool) -> Agents needs { GpuSys } fails { GpuError } {
+    let n = suffixes.len()
+    if n == 0 || n > 8 { fail GpuError { message: "agents takes 1 to 8 suffixes, got $n" } }
+    if prefix_ids.len() == 0 { fail GpuError { message: "the shared prefix is empty" } }
+    let longest: u32 = 0
+    for a in 0u64..n {
+        if suffixes[a].len() == 0 { fail GpuError { message: "suffix $a has no tokens" } }
+        if suffixes[a].len().to_u32() > longest { longest = suffixes[a].len().to_u32() }
+    }
+    let np = prefix_ids.len().to_u32()
+    let gr = Graph.open(g, m, np, tail_cap(longest, max_tokens), n.to_u32())?
+    let t0 = std.perf.now_ns()
+    gr.prefill(prefix_ids)?
+    let t1 = std.perf.now_ns()
+    let generated: Vec<Vec<u32>> = []
+    let done: Vec<bool> = []
+    let zeros: Vec<u32> = []
+    for a in 0u64..n {
+        let empty: Vec<u32> = []
+        generated.push(empty)
+        done.push(max_tokens == 0)
+        zeros.push(0)
+    }
+    Agents {
+        n_agents: n.to_u32(),
+        prefix_len: np,
+        max_tokens: max_tokens,
+        ignore_eos: ignore_eos,
+        suffixes: suffixes.clone(),
+        generated: generated,
+        done: done,
+        steps: 0,
+        prefill_ns: t1 - t0,
+        step_ns: [],
+        step_gpu_ns: [],
+        feed_tok: zeros.clone(),
+        feed_pos: zeros.clone(),
+        feed_tail: zeros,
+        gr: gr,
+    }
+}
+
+/// True once every agent has stopped.
+pub fn Agents.finished(ag: Agents) -> bool {
+    for d in ag.done { if !d { return false } }
+    true
+}
+
+/// Runs one decode step for all agents. Returns, per agent, whether it got a new token this
+/// step (the token is the last of `generated[a]`). Does nothing once `finished`.
+pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuError } {
+    let n = ag.n_agents.to_u64()
+    let got: Vec<bool> = [false for _a in 0u64..n]
+    if ag.finished() { return got }
+    let s = ag.steps
+    for a in 0u64..n {
+        if ag.done[a] { continue }
+        let sl = ag.suffixes[a].len().to_u32()
+        ag.feed_tok[a] = if s < sl { ag.suffixes[a][s.to_u64()] } else { ag.generated[a][ag.generated[a].len() - 1] }
+        ag.feed_pos[a] = ag.prefix_len + s
+        ag.feed_tail[a] = s + 1
+    }
+    let t0 = std.perf.now_ns()
+    let out = ag.gr.decode_step_ex(ag.feed_tok, ag.feed_pos, ag.feed_tail, ag.n_agents, ag.ignore_eos)?
+    let t1 = std.perf.now_ns()
+    ag.step_ns.push(t1 - t0)
+    ag.step_gpu_ns.push(ag.gr.last_gpu_ns)
+    for a in 0u64..n {
+        if ag.done[a] { continue }
+        // Outputs before the last suffix token are still reading the suffix.
+        if s + 1 < ag.suffixes[a].len().to_u32() { continue }
+        let t = out[a]
+        if !ag.ignore_eos && is_eog(t) {
+            ag.done[a] = true
+            continue
+        }
+        ag.generated[a].push(t)
+        got[a] = true
+        if ag.generated[a].len() >= ag.max_tokens.to_u64() { ag.done[a] = true }
+    }
+    ag.steps += 1
+    got
+}
+
+/// Runs steps until every agent has stopped.
+pub fn Agents.run(mut ag: Agents) needs { GpuSys } fails { GpuError } {
+    while !ag.finished() { let _g = ag.step()? }
+}
+
+/// Median of `xs`, 0 when empty.
+pub fn median_ns(xs: [u64]) -> u64 {
+    if xs.len() == 0 { return 0 }
+    let v: Vec<u64> = xs.to_vec()
+    v.sort()
+    v[v.len() / 2]
+}
