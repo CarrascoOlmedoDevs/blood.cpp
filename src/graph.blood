@@ -1,0 +1,61 @@
+/// The model graph: prefill into the shared KV cache, and the decode step for `n_rows` rows.
+/// M4-T stub. M4-1 implements `decode_step` and `debug_forward`, M4-2 implements `prefill`.
+/// Every function fails until then, so `tests/check_logits.py` and `tests/check_greedy.py` fail.
+namespace bcpp
+
+/// Engine state for one model. `max_prefix` is the shared KV capacity P, `max_tail` the
+/// private tail capacity T, `max_agents` the agent count A (PLAN.md 4.3).
+pub struct Graph {
+    pub config: Config
+    pub max_prefix: u32
+    pub max_tail: u32
+    pub max_agents: u32
+    /// Tokens now in the shared KV cache.
+    pub prefix_len: u32
+}
+
+/// What `Graph.debug_forward` returns for `tokens` of length `n`.
+pub struct DebugOut {
+    /// f32 [n, n_embd]: the hidden state after layer 0's second residual add, one row per token.
+    pub layer0: Vec<f32>
+    /// f32 [n_vocab]: logits for the last token.
+    pub logits: Vec<f32>
+}
+
+priv fn todo(what: str) -> GpuError { GpuError { message: "$what is not implemented yet (M4-1/M4-2)" } }
+
+pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
+    let _ = g
+    let _ = m
+    let _ = max_prefix
+    let _ = max_tail
+    let _ = max_agents
+    fail todo("Graph.open")
+}
+
+/// Runs `tokens` at positions `prefix_len..` and stores only their K and V in the shared cache.
+pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuError } {
+    let _ = gr.prefix_len
+    let _ = tokens
+    fail todo("Graph.prefill")
+}
+
+/// One decode step for `n_rows` rows. Row `i` feeds `tokens[i]` at `positions[i]`, and its tail
+/// already counts that token (`tail_lens[i]`, PLAN.md 4.3). Returns the argmax token of each row.
+pub fn Graph.decode_step(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let _ = gr.prefix_len
+    let _ = tokens
+    let _ = positions
+    let _ = tail_lens
+    let _ = n_rows
+    fail todo("Graph.decode_step")
+}
+
+/// Diagnostic for `gate0_run model`: prefill `tokens[0..n-1]`, run the last token through the
+/// decode step as tail token 0, and return layer 0 hidden states for all `n` tokens plus the
+/// last token's logits.
+pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { GpuSys } fails { GpuError } {
+    let _ = gr.prefix_len
+    let _ = tokens
+    fail todo("Graph.debug_forward")
+}

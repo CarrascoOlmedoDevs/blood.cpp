@@ -1,0 +1,38 @@
+/// `gate0_run model MODEL IDS OUT`: runs the real M4 graph on the prompt in IDS and writes
+/// what `tests/check_logits.py` compares against `tests/ref_numpy.py`.
+///
+/// IDS is little-endian u32 token IDs, BOS first. Writes:
+///   OUT.layer0.bin  f32 [n_tokens, n_embd]  hidden state after layer 0's second residual add
+///   OUT.logits.bin  f32 [n_vocab]           logits for the last token
+namespace gate0
+
+priv fn f32_bytes(v: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x.to_bits()) }
+    out
+}
+
+priv fn put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { bcpp.GpuError } {
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail bcpp.GpuError { message: "cannot write $path" } }
+}
+
+priv fn run_model(path: str, ids_path: str, out: str) needs { bcpp.GpuSys, std.sys.Stdio, std.sys.Fs } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let n: u64 = 0
+    let src = g.map_file(ids_path, mut n)?
+    let bytes: Vec<u8> = Vec.filled(n, 0u8)
+    src.read(0, mut bytes)?
+    let ids: Vec<u32> = []
+    for i in 0u64..(n / 4) { ids.push(std.bytes.load_u32_le(bytes, i * 4)) }
+    if ids.len() < 2 { fail bcpp.GpuError { message: "$ids_path needs at least 2 tokens" } }
+    let m = bcpp.Model.open(g, path)?
+    let n_embd = m.config.n_embd.to_u64()
+    let n_vocab = m.config.n_vocab.to_u64()
+    let gr = bcpp.Graph.open(g, m, ids.len().to_u32(), 64, 1)?
+    let d = gr.debug_forward(ids)?
+    if d.layer0.len() != ids.len() * n_embd { fail bcpp.GpuError { message: "layer0 has ${d.layer0.len()} floats, want ${ids.len() * n_embd}" } }
+    if d.logits.len() != n_vocab { fail bcpp.GpuError { message: "logits has ${d.logits.len()} floats, want $n_vocab" } }
+    put("$out.layer0.bin", f32_bytes(d.layer0))?
+    put("$out.logits.bin", f32_bytes(d.logits))?
+    std.sys.Stdio.eprintln("model ok tokens ${ids.len()}")
+}

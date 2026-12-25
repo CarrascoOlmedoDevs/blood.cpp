@@ -3,6 +3,7 @@
 ///   gate0_run attn DIR OUT       shared-prefix attention, 28 layers, 8 agents
 ///   gate0_run mm MODEL DIR OUT   every 2-D weight of the model, 8 rows
 ///   gate0_run kernel NAME DIR    one M3 kernel on the inputs in DIR (kernel_run.blood)
+///   gate0_run model MODEL IDS OUT  the M4 graph on one prompt (model_run.blood)
 namespace gate0
 
 priv const STEPS: u64 = 25
@@ -181,10 +182,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                 mm(args[1], args[2], args[3])?
             } else if args.len() == 3 && args[0] == "kernel" {
                 run_kernel(args[1], args[2])?
+            } else if args.len() == 4 && args[0] == "model" {
+                run_model(args[1], args[2], args[3])?
             } else if args.len() == 1 {
                 probe(args[0])?
             } else {
-                fail bcpp.GpuError { message: "usage: gate0_run MODEL | attn DIR OUT | mm MODEL DIR OUT | kernel NAME DIR" }
+                fail bcpp.GpuError { message: "usage: gate0_run MODEL | attn DIR OUT | mm MODEL DIR OUT | kernel NAME DIR | model MODEL IDS OUT" }
             }
             true
         } catch {
