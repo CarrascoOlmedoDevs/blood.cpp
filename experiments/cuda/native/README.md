@@ -61,3 +61,5 @@ Validation:
 - An early comparison counted the private seed in the prefix as well. The isolated history test exposed it. Both runners were corrected and the affected measurements discarded. Use the branch tip.
 
 See [BloodFlow CUDA trials](BLOODFLOW.md) for optional parallel prefill, CUDA Graphs, Tensor Cores, GPU greedy sampling and matched measurements.
+
+See the [Q4_0 matrix lab](Q4_LAB.md) for the opt-in BF_Q4 layout and paired measurements.
