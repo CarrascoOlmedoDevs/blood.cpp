@@ -1,0 +1,258 @@
+/// `gate0_run kernel NAME DIR`: runs one M3 kernel on the inputs that `tests/kernel_cases.py`
+/// wrote to DIR, and writes its outputs there.
+///
+/// DIR/params.bin holds little-endian u32 words. Words 0 to 3 are B (rows), H, G, D for the
+/// Shape. The words after them depend on NAME and are listed above each runner below. A u64
+/// takes two words, low first. Weights come from DIR/model.gguf, a link to the model file.
+/// Every output buffer starts as quiet NaN, so a value the kernel never wrote fails the check.
+namespace gate0
+
+priv fn words(g: bcpp.Gpu, dir: str) -> Vec<u32> needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let n: u64 = 0
+    let b = g.map_file("$dir/params.bin", mut n)?
+    let bytes: Vec<u8> = Vec.filled(n, 0u8)
+    b.read(0, mut bytes)?
+    let out: Vec<u32> = []
+    for i in 0u64..(n / 4) { out.push(std.bytes.load_u32_le(bytes, i * 4)) }
+    out
+}
+
+priv fn wide(w: Vec<u32>, i: u64) -> u64 { w[i].to_u64() | (w[i + 1].to_u64() << 32) }
+
+priv fn shape(w: Vec<u32>) -> bcpp.Shape {
+    bcpp.Shape { rows: w[0], heads: w[1], kv_heads: w[2], head_dim: w[3], chunk: bcpp.PREFIX_CHUNK }
+}
+
+/// A writable GPU buffer holding a copy of DIR/NAME.
+priv fn load(g: bcpp.Gpu, dir: str, name: str) -> bcpp.Buf needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let n: u64 = 0
+    let src = g.map_file("$dir/$name", mut n)?
+    let bytes: Vec<u8> = Vec.filled(n, 0u8)
+    src.read(0, mut bytes)?
+    let b = g.buffer(n)?
+    b.write(0, bytes)?
+    b
+}
+
+/// A buffer of `len` bytes filled with quiet NaN.
+priv fn blank(g: bcpp.Gpu, len: u64) -> bcpp.Buf needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let b = g.buffer(len)?
+    let bytes: Vec<u8> = []
+    for _i in 0u64..(len / 4) { bytes.push_u32_le(0x7FC00000u32) }
+    b.write(0, bytes)?
+    b
+}
+
+priv fn dump(b: bcpp.Buf, len: u64, dir: str, name: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(0, mut bytes)?
+    std.sys.Fs.write("$dir/$name", bytes) catch { std.sys.IoError { .. } => fail bcpp.GpuError { message: "cannot write $dir/$name" } }
+}
+
+priv fn at(b: bcpp.Buf) -> bcpp.At { bcpp.At { buf: b, off: 0 } }
+
+/// Words 4 to 9: weight offset (u64), ggml type, n_in, n_out, row_bytes.
+priv fn tensor(w: Vec<u32>) -> bcpp.TensorRef {
+    bcpp.TensorRef { off: wide(w, 4), ggml_type: w[6], n_in: w[7], n_out: w[8], row_bytes: w[9] }
+}
+
+priv fn model(g: bcpp.Gpu, dir: str) -> bcpp.Buf needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let n: u64 = 0
+    g.map_file("$dir/model.gguf", mut n)?
+}
+
+priv fn finish(e: bcpp.Enc) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    e.submit()?
+    let _ = e.wait()?
+}
+
+/// Words 4 to 10: tensor (see `tensor`), n. tokens.bin u32 [n] -> out.bin f32 [n, n_in].
+priv fn run_embed(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let t = tensor(w)
+    let n = w[10]
+    let m = model(g, dir)?
+    let tokens = load(g, dir, "tokens.bin")?
+    let len = n.to_u64() * t.n_in.to_u64() * 4
+    let out = blank(g, len)?
+    let p = bcpp.OpsPipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc_embed(e, m, t, at(tokens), at(out), n)?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Words 4 to 6: n, n_embd, eps bits. x.bin f32 [n, E], w.bin f32 [E] -> out.bin f32 [n, E].
+priv fn run_rms_norm(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let n = w[4]
+    let len = n.to_u64() * w[5].to_u64() * 4
+    let x = load(g, dir, "x.bin")?
+    let weight = load(g, dir, "w.bin")?
+    let out = blank(g, len)?
+    let p = bcpp.OpsPipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc_rms_norm(e, at(x), at(weight), at(out), n, w[5], std.f32.from_bits(w[6]))?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Word 4: n. q.bin f32 [n, H, D], inv_freq.bin f32 [D/2], pos.bin u32 [n] -> out.bin f32 [n, H, D].
+priv fn run_rope_q(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let s = shape(w)
+    let n = w[4]
+    let len = n.to_u64() * s.heads.to_u64() * s.head_dim.to_u64() * 4
+    let q = load(g, dir, "q.bin")?
+    let inv = load(g, dir, "inv_freq.bin")?
+    let pos = load(g, dir, "pos.bin")?
+    let out = blank(g, len)?
+    let p = bcpp.OpsPipes.open(g, s)?
+    let e = g.begin()?
+    p.enc_rope_q(e, s, at(q), at(out), at(inv), at(pos), n)?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Words 4 to 8: n, head_stride, cache layer offset in bytes (u64), cache bytes.
+/// k.bin and v.bin f32 [n, G*D], kc.bin and vc.bin half (the starting caches), inv_freq.bin,
+/// pos.bin u32 [n], row_base.bin u32 [n] -> kc_out.bin and vc_out.bin, the whole caches.
+priv fn run_kv_store(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let s = shape(w)
+    let n = w[4]
+    let off = wide(w, 6)
+    let len = w[8].to_u64()
+    let k = load(g, dir, "k.bin")?
+    let v = load(g, dir, "v.bin")?
+    let kc = load(g, dir, "kc.bin")?
+    let vc = load(g, dir, "vc.bin")?
+    let inv = load(g, dir, "inv_freq.bin")?
+    let pos = load(g, dir, "pos.bin")?
+    let base = load(g, dir, "row_base.bin")?
+    let p = bcpp.OpsPipes.open(g, s)?
+    let e = g.begin()?
+    p.enc_kv_store(e, s, at(k), at(v), bcpp.At { buf: kc, off: off }, bcpp.At { buf: vc, off: off }, at(inv), at(pos), at(base), n, w[5])?
+    finish(e)?
+    dump(kc, len, dir, "kc_out.bin")?
+    dump(vc, len, dir, "vc_out.bin")?
+}
+
+/// Word 4: element count. a.bin and b.bin f32 -> out.bin f32. Used by swiglu and add.
+priv fn run_pair(g: bcpp.Gpu, w: Vec<u32>, dir: str, swiglu: bool) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let count = w[4]
+    let len = count.to_u64() * 4
+    let a = load(g, dir, "a.bin")?
+    let b = load(g, dir, "b.bin")?
+    let out = blank(g, len)?
+    let p = bcpp.OpsPipes.open(g, shape(w))?
+    let e = g.begin()?
+    if swiglu { p.enc_swiglu(e, at(a), at(b), at(out), count)? } else { p.enc_add(e, at(a), at(b), at(out), count)? }
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Words 4 and 5: n_rows, n_vocab. logits.bin f32 [n_rows, V] -> out.bin u32 [n_rows].
+priv fn run_argmax(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let len = w[4].to_u64() * 4
+    let logits = load(g, dir, "logits.bin")?
+    let out = blank(g, len)?
+    let p = bcpp.OpsPipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc_argmax(e, at(logits), at(out), w[4], w[5])?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Words 4 to 8: prefix_len, prefix_cap, tail_cap, agent_stride, tail layer offset in bytes (u64).
+/// q.bin f32 [B, H, D], k.bin and v.bin half [G, prefix_cap, D] (one layer), tk.bin and tv.bin
+/// half (the whole tail caches), tail_len.bin u32 [B].
+/// Runs attn_prefix and attn_tail, then attn_merge over every part.
+/// -> part_o.bin f32 [n_parts, B, H, D], part_ms.bin f32 [n_parts, B, H, 2], out.bin f32 [B, H*D].
+priv fn run_attn_tail(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let s = shape(w)
+    let prefix_parts = (w[4] + s.chunk - 1) / s.chunk
+    let a = bcpp.AttnParams {
+        prefix_len: w[4], prefix_cap: w[5], tail_cap: w[6], agent_stride: w[7],
+        n_prefix_parts: prefix_parts, n_parts: prefix_parts + 1,
+        scale: 1.0f32 / std.f32.sqrt(s.head_dim.to_f32()), pos0: 0,
+    }
+    let off = wide(w, 8)
+    let rows = s.rows.to_u64() * s.heads.to_u64()
+    let o_len = a.n_parts.to_u64() * rows * s.head_dim.to_u64() * 4
+    let ms_len = a.n_parts.to_u64() * rows * 8
+    let out_len = rows * s.head_dim.to_u64() * 4
+    let q = load(g, dir, "q.bin")?
+    let k = load(g, dir, "k.bin")?
+    let v = load(g, dir, "v.bin")?
+    let tk = load(g, dir, "tk.bin")?
+    let tv = load(g, dir, "tv.bin")?
+    let tail_len = load(g, dir, "tail_len.bin")?
+    let part_o = blank(g, o_len)?
+    let part_ms = blank(g, ms_len)?
+    let out = blank(g, out_len)?
+    let prefix = bcpp.AttnPipes.open(g, s)?
+    let tail = bcpp.AttnTailPipes.open(g, s)?
+    let e = g.begin()?
+    prefix.enc_prefix(e, s, a, at(q), at(k), at(v), at(part_o), at(part_ms))?
+    tail.enc_tail(e, s, a, at(q), bcpp.At { buf: tk, off: off }, bcpp.At { buf: tv, off: off }, at(part_o), at(part_ms), at(tail_len))?
+    e.barrier()?
+    prefix.enc_merge(e, s, a, at(part_o), at(part_ms), at(out))?
+    finish(e)?
+    dump(part_o, o_len, dir, "part_o.bin")?
+    dump(part_ms, ms_len, dir, "part_ms.bin")?
+    dump(out, out_len, dir, "out.bin")?
+}
+
+/// Words 4 to 6: n, pos0, prefix_cap. q.bin f32 [n, H, D], k.bin and v.bin half
+/// [G, prefix_cap, D] -> out.bin f32 [n, H*D].
+priv fn run_attn_prefill(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let s = shape(w)
+    let n = w[4]
+    let a = bcpp.AttnParams {
+        prefix_len: w[5] + n, prefix_cap: w[6], tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0,
+        scale: 1.0f32 / std.f32.sqrt(s.head_dim.to_f32()), pos0: w[5],
+    }
+    let len = n.to_u64() * s.heads.to_u64() * s.head_dim.to_u64() * 4
+    let q = load(g, dir, "q.bin")?
+    let k = load(g, dir, "k.bin")?
+    let v = load(g, dir, "v.bin")?
+    let out = blank(g, len)?
+    let p = bcpp.AttnTailPipes.open(g, s)?
+    let e = g.begin()?
+    p.enc_prefill(e, s, a, at(q), at(k), at(v), at(out), n)?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Words 4 to 10: tensor (see `tensor`), n_rows. x.bin f32 [n, n_in] -> out.bin f32 [n, n_out].
+priv fn run_mm_pre(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let t = tensor(w)
+    let n = w[10]
+    let m = model(g, dir)?
+    let x = load(g, dir, "x.bin")?
+    let len = n.to_u64() * t.n_out.to_u64() * 4
+    let out = blank(g, len)?
+    let p = bcpp.MatmulPrePipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc(e, m, t, at(x), at(out), n)?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Stdio, std.sys.Fs } fails { bcpp.GpuError } {
+    let g = bcpp.Gpu.open()?
+    let w = words(g, dir)?
+    if w.len() < 4 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words" } }
+    match name {
+        "embed_q6_K" => run_embed(g, w, dir)?
+        "rms_norm" => run_rms_norm(g, w, dir)?
+        "rope_q" => run_rope_q(g, w, dir)?
+        "kv_store" => run_kv_store(g, w, dir)?
+        "swiglu" => run_pair(g, w, dir, true)?
+        "add" => run_pair(g, w, dir, false)?
+        "argmax" => run_argmax(g, w, dir)?
+        "attn_tail" => run_attn_tail(g, w, dir)?
+        "attn_prefill" => run_attn_prefill(g, w, dir)?
+        "mul_mm_pre" => run_mm_pre(g, w, dir)?
+        _ => fail bcpp.GpuError { message: "unknown kernel $name" }
+    }
+    std.sys.Stdio.eprintln("kernel $name ok")
+}

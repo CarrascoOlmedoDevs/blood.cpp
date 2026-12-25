@@ -1,0 +1,62 @@
+/// Encoders for the small kernels in `ops.metal`. Stub: ticket M3-1 writes the bodies.
+namespace bcpp
+
+@derive(Copy)
+pub struct OpsPipes {
+    priv embed: Pipe
+    priv rms_norm: Pipe
+    priv rope_q: Pipe
+    priv kv_store: Pipe
+    priv swiglu: Pipe
+    priv add: Pipe
+    priv argmax: Pipe
+}
+
+pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    OpsPipes {
+        embed: g.pipeline("embed_q6_K", c)?,
+        rms_norm: g.pipeline("rms_norm", c)?,
+        rope_q: g.pipeline("rope_q", c)?,
+        kv_store: g.pipeline("kv_store", c)?,
+        swiglu: g.pipeline("swiglu", c)?,
+        add: g.pipeline("add", c)?,
+        argmax: g.pipeline("argmax", c)?,
+    }
+}
+
+/// out[i] = row `tokens[i]` of the Q6_K weight `t`, as float [n, t.n_in].
+pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_embed: not written yet (M3-1)" }
+}
+
+/// out [n, n_embd] = rms_norm(x [n, n_embd]) * w [n_embd].
+pub fn OpsPipes.enc_rms_norm(p: OpsPipes, e: Enc, x: At, w: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_rms_norm: not written yet (M3-1)" }
+}
+
+/// q_out [n, s.heads, s.head_dim] = q_in rotated by pos[i] * inv_freq, neighboring pairs.
+pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, inv_freq: At, pos: At, n: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_rope_q: not written yet (M3-1)" }
+}
+
+/// Rotates k [n, G*D] by pos, converts k and v to half, and writes row `i`, KV head `g` at
+/// element `row_base[i] + g * head_stride` of the K and V caches.
+pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_kv_store: not written yet (M3-1)" }
+}
+
+/// out[i] = silu(gate[i]) * up[i] for `count` elements.
+pub fn OpsPipes.enc_swiglu(p: OpsPipes, e: Enc, gate: At, up: At, out: At, count: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_swiglu: not written yet (M3-1)" }
+}
+
+/// out[i] = a[i] + b[i] for `count` elements.
+pub fn OpsPipes.enc_add(p: OpsPipes, e: Enc, a: At, b: At, out: At, count: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_add: not written yet (M3-1)" }
+}
+
+/// tokens[i] = the lowest index of the largest value in row `i` of logits [n_rows, n_vocab].
+pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: u32, n_vocab: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_argmax: not written yet (M3-1)" }
+}

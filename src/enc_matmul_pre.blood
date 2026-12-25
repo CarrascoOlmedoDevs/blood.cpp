@@ -1,0 +1,18 @@
+/// Encoders for the quantized prefill matrix kernels. Stub: ticket M3-3 writes the body.
+namespace bcpp
+
+@derive(Copy)
+pub struct MatmulPrePipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe }
+
+pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } fails { GpuError } {
+    MatmulPrePipes {
+        q4_0: g.pipeline("mul_mm_pre_q4_0", s.consts())?,
+        q4_1: g.pipeline("mul_mm_pre_q4_1", s.consts())?,
+        q6_k: g.pipeline("mul_mm_pre_q6_K", s.consts())?,
+    }
+}
+
+/// y [n_rows, t.n_out] = x [n_rows, t.n_in] times the transpose of weight `t`, for 1 to 512 rows.
+pub fn MatmulPrePipes.enc(p: MatmulPrePipes, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "mul_mm_pre: not written yet (M3-3)" }
+}

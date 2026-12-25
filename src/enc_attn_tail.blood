@@ -1,0 +1,24 @@
+/// Encoders for the private-tail and prefill attention kernels. Stub: ticket M3-2 writes the bodies.
+namespace bcpp
+
+@derive(Copy)
+pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe }
+
+pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
+    let r = s.heads / s.kv_heads
+    AttnTailPipes {
+        tail: g.pipeline("attn_tail_b${s.rows}_r${r}_d${s.head_dim}", s.consts())?,
+        prefill: g.pipeline("attn_prefill_r${r}_d${s.head_dim}", s.consts())?,
+    }
+}
+
+/// Writes part `a.n_prefix_parts` of part_o and part_ms: agent `b` attends to its first
+/// `tail_len[b]` tail tokens. k and v are bound at the layer, as in PLAN.md section 4.3.
+pub fn AttnTailPipes.enc_tail(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, tail_len: At) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_tail: not written yet (M3-2)" }
+}
+
+/// out [n, H*D]: query row `i` of q [n, H, D] attends to shared positions 0 to `a.pos0 + i`.
+pub fn AttnTailPipes.enc_prefill(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    fail GpuError { message: "enc_prefill: not written yet (M3-2)" }
+}
