@@ -1,4 +1,4 @@
-/// Encoders for the small kernels in `ops.metal`. Stub: ticket M3-1 writes the bodies.
+/// Encoders for the small kernels in `ops.metal`.
 namespace bcpp
 
 @derive(Copy)
@@ -27,36 +27,78 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
 
 /// out[i] = row `tokens[i]` of the Q6_K weight `t`, as float [n, t.n_in].
 pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_embed: not written yet (M3-1)" }
+    if t.ggml_type != 14 { fail GpuError { message: "enc_embed: token_embd is type ${t.ggml_type}, expected Q6_K" } }
+    e.pipe(p.embed)?
+    e.buf(0, tokens.buf, tokens.off)?
+    e.buf(1, w, t.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [t.n_in, n, t.row_bytes])?
+    e.dispatch([(t.n_in + 255) / 256, n, 1u32], [256u32, 1u32, 1u32])?
 }
 
 /// out [n, n_embd] = rms_norm(x [n, n_embd]) * w [n_embd].
 pub fn OpsPipes.enc_rms_norm(p: OpsPipes, e: Enc, x: At, w: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_rms_norm: not written yet (M3-1)" }
+    e.pipe(p.rms_norm)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, w.buf, w.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 
 /// q_out [n, s.heads, s.head_dim] = q_in rotated by pos[i] * inv_freq, neighboring pairs.
 pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, inv_freq: At, pos: At, n: u32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_rope_q: not written yet (M3-1)" }
+    let pairs = s.heads * s.head_dim / 2
+    e.pipe(p.rope_q)?
+    e.buf(0, q_in.buf, q_in.off)?
+    e.buf(1, q_out.buf, q_out.off)?
+    e.buf(2, inv_freq.buf, inv_freq.off)?
+    e.buf(3, pos.buf, pos.off)?
+    e.params(4, [n, s.heads, s.head_dim, 0u32])?
+    e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
 }
 
 /// Rotates k [n, G*D] by pos, converts k and v to half, and writes row `i`, KV head `g` at
 /// element `row_base[i] + g * head_stride` of the K and V caches.
 pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_kv_store: not written yet (M3-1)" }
+    let pairs = s.kv_heads * s.head_dim / 2
+    e.pipe(p.kv_store)?
+    e.buf(0, k.buf, k.off)?
+    e.buf(1, v.buf, v.off)?
+    e.buf(2, k_cache.buf, k_cache.off)?
+    e.buf(3, v_cache.buf, v_cache.off)?
+    e.buf(4, inv_freq.buf, inv_freq.off)?
+    e.buf(5, pos.buf, pos.off)?
+    e.buf(6, row_base.buf, row_base.off)?
+    e.params(7, [n, s.kv_heads, s.head_dim, head_stride])?
+    e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
 }
 
 /// out[i] = silu(gate[i]) * up[i] for `count` elements.
 pub fn OpsPipes.enc_swiglu(p: OpsPipes, e: Enc, gate: At, up: At, out: At, count: u32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_swiglu: not written yet (M3-1)" }
+    e.pipe(p.swiglu)?
+    e.buf(0, gate.buf, gate.off)?
+    e.buf(1, up.buf, up.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [count, 1u32, 0u32])?
+    e.dispatch([(count + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 
 /// out[i] = a[i] + b[i] for `count` elements.
 pub fn OpsPipes.enc_add(p: OpsPipes, e: Enc, a: At, b: At, out: At, count: u32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_add: not written yet (M3-1)" }
+    e.pipe(p.add)?
+    e.buf(0, a.buf, a.off)?
+    e.buf(1, b.buf, b.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [count, 1u32, 0u32])?
+    e.dispatch([(count + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 
 /// tokens[i] = the lowest index of the largest value in row `i` of logits [n_rows, n_vocab].
 pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: u32, n_vocab: u32) needs { GpuSys } fails { GpuError } {
-    fail GpuError { message: "enc_argmax: not written yet (M3-1)" }
+    e.pipe(p.argmax)?
+    e.buf(0, logits.buf, logits.off)?
+    e.buf(1, tokens.buf, tokens.off)?
+    e.params(2, [n_vocab, n_rows, 0u32])?
+    e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
 }
