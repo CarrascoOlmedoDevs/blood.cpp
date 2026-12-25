@@ -1,9 +1,18 @@
-/// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full.
+/// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full; `blood_cpp info MODEL` prints the model config.
 namespace bcpp
 
 priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     let g = Gpu.open()?
     std.sys.Stdio.eprintln("shaders ok, max buffer ${g.info(0)}, page size ${g.info(5)}")
+}
+
+priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, path)?
+    let text = m.info_text()
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
@@ -13,7 +22,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         try {
             match command {
                 "selfcheck" => selfcheck()?
-                _ => fail GpuError { message: "usage: blood_cpp selfcheck" }
+                "info" => {
+                    if args.len() < 2 { fail GpuError { message: "usage: blood_cpp info MODEL" } }
+                    info(args[1].clone())?
+                }
+                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL" }
             }
             0u8
         } catch {

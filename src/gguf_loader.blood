@@ -1,0 +1,131 @@
+/// Reads a GGUF header out of the mapped model buffer and turns it into a Llama config and weight table.
+namespace bcpp
+
+priv const FIRST_HEAD_BYTES: u64 = 16_777_216
+
+/// Copies the GGUF header out of `buf`: 16 MiB first (or the whole file), doubling while the parser needs more.
+pub fn read_head(buf: Buf, file_len: u64) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let n = if file_len < FIRST_HEAD_BYTES { file_len } else { FIRST_HEAD_BYTES }
+    while true {
+        let head: Vec<u8> = std.Vec.filled(n, 0u8)
+        buf.read(0, mut head)?
+        let info = gguf.inspect(head, file_len)
+        if info.status == gguf.Status.NeedMoreBytes && n < file_len {
+            n = if n * 2 < file_len { n * 2 } else { file_len }
+            continue
+        }
+        return head
+    }
+    fail GpuError { message: "unreachable" }
+}
+
+priv fn need_u32(head: [u8], key: str) -> u32 fails { GpuError } {
+    let .Some(v) = gguf.get_u32(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+
+priv fn need_f32(head: [u8], key: str) -> f32 fails { GpuError } {
+    let .Some(v) = gguf.get_f32(head, key) else { fail GpuError { message: "missing GGUF key $key" } }
+    v
+}
+
+priv fn to_ref(t: gguf.TensorInfo, data_offset: u64) -> TensorRef {
+    let n_out: u64 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+    TensorRef {
+        off: data_offset + t.offset,
+        ggml_type: t.elem_type,
+        n_in: t.dims[0].to_u32(),
+        n_out: n_out.to_u32(),
+        row_bytes: (t.byte_len / n_out).to_u32(),
+    }
+}
+
+priv fn need_tensor(names: [str], refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    for i in 0u64..names.len() {
+        if names[i] == name { return refs[i] }
+    }
+    fail GpuError { message: "missing tensor $name" }
+}
+
+priv fn supported_type(t: u32) -> bool { t == 0 || t == 2 || t == 3 || t == 14 }
+
+/// Validates a GGUF header held in `head` and builds the Llama config and weight table.
+/// `file_len` is the real file size, so a file cut short fails here.
+pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() {
+        let why = match info.status {
+            gguf.Status.BadMagic => "not a GGUF file (bad magic)",
+            gguf.Status.TruncatedFile => "truncated GGUF file",
+            gguf.Status.NeedMoreBytes => "truncated GGUF file",
+            _ => "invalid GGUF header",
+        }
+        fail GpuError { message: "$why: ${std.text.show(info.status)}" }
+    }
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "missing GGUF key general.architecture" }
+    }
+    if arch != "llama" { fail GpuError { message: "unsupported architecture $arch, want llama" } }
+
+    let names: Vec<str> = []
+    let refs: Vec<TensorRef> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
+        if !supported_type(t.elem_type) {
+            fail GpuError { message: "unsupported tensor type ${t.elem_type} in $name" }
+        }
+        names.push(name)
+        refs.push(to_ref(t, info.data_offset))
+    }
+    if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
+
+    let token_embd = need_tensor(names, refs, "token_embd.weight")?
+    if token_embd.ggml_type != 14 {
+        fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type}, want Q6_K (14)" }
+    }
+    let rope_freqs = need_tensor(names, refs, "rope_freqs.weight")?
+    let output_norm = need_tensor(names, refs, "output_norm.weight")?
+    let output = try { need_tensor(names, refs, "output.weight")? } catch { GpuError { .. } => token_embd }
+
+    let n_layers = need_u32(head, "llama.block_count")?
+    let layers: Vec<Layer> = []
+    for l in 0u32..n_layers {
+        let p = "blk.$l."
+        layers.push(Layer {
+            attn_norm: need_tensor(names, refs, "${p}attn_norm.weight")?,
+            attn_q: need_tensor(names, refs, "${p}attn_q.weight")?,
+            attn_k: need_tensor(names, refs, "${p}attn_k.weight")?,
+            attn_v: need_tensor(names, refs, "${p}attn_v.weight")?,
+            attn_output: need_tensor(names, refs, "${p}attn_output.weight")?,
+            ffn_norm: need_tensor(names, refs, "${p}ffn_norm.weight")?,
+            ffn_gate: need_tensor(names, refs, "${p}ffn_gate.weight")?,
+            ffn_up: need_tensor(names, refs, "${p}ffn_up.weight")?,
+            ffn_down: need_tensor(names, refs, "${p}ffn_down.weight")?,
+        })
+    }
+
+    let n_embd = need_u32(head, "llama.embedding_length")?
+    let heads = need_u32(head, "llama.attention.head_count")?
+    let head_dim = gguf.get_u32(head, "llama.attention.key_length") ?? (n_embd / heads)
+    let config = Config {
+        layers: n_layers,
+        n_embd: n_embd,
+        n_ff: need_u32(head, "llama.feed_forward_length")?,
+        heads: heads,
+        kv_heads: need_u32(head, "llama.attention.head_count_kv")?,
+        head_dim: head_dim,
+        n_vocab: token_embd.n_out,
+        bos: need_u32(head, "tokenizer.ggml.bos_token_id")?,
+        eos: need_u32(head, "tokenizer.ggml.eos_token_id")?,
+        rope_base: need_f32(head, "llama.rope.freq_base")?,
+        norm_eps: need_f32(head, "llama.attention.layer_norm_rms_epsilon")?,
+        data_offset: info.data_offset,
+    }
+    Meta {
+        config: config,
+        weights: Weights { rope_freqs: rope_freqs, token_embd: token_embd, output_norm: output_norm, output: output, layers: layers },
+        names: names,
+        refs: refs,
+    }
+}

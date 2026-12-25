@@ -1,0 +1,99 @@
+/// Llama model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
+namespace bcpp
+
+@derive(Copy)
+pub struct Config {
+    pub layers: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub heads: u32
+    pub kv_heads: u32
+    pub head_dim: u32
+    pub n_vocab: u32
+    pub bos: u32
+    pub eos: u32
+    pub rope_base: f32
+    pub norm_eps: f32
+    pub data_offset: u64
+}
+
+/// The weights of one transformer block. `off` is an absolute byte offset into the model buffer.
+@derive(Copy)
+pub struct Layer {
+    pub attn_norm: TensorRef
+    pub attn_q: TensorRef
+    pub attn_k: TensorRef
+    pub attn_v: TensorRef
+    pub attn_output: TensorRef
+    pub ffn_norm: TensorRef
+    pub ffn_gate: TensorRef
+    pub ffn_up: TensorRef
+    pub ffn_down: TensorRef
+}
+
+/// `output` is `token_embd` when the file has no `output.weight`.
+pub struct Weights {
+    pub rope_freqs: TensorRef
+    pub token_embd: TensorRef
+    pub output_norm: TensorRef
+    pub output: TensorRef
+    pub layers: Vec<Layer>
+}
+
+/// What the header says, before any GPU state. `names[i]` and `refs[i]` follow file order.
+pub struct Meta {
+    pub config: Config
+    pub weights: Weights
+    pub names: Vec<str>
+    pub refs: Vec<TensorRef>
+}
+
+pub struct Model {
+    pub config: Config
+    pub buf: Buf
+    pub file_len: u64
+    /// GGUF header bytes (`head_bytes` long), kept for the tokenizer.
+    pub head: Vec<u8>
+    pub head_bytes: u64
+    pub weights: Weights
+    pub names: Vec<str>
+    pub refs: Vec<TensorRef>
+}
+
+pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    let head = read_head(buf, file_len)?
+    let meta = parse_meta(head, file_len)?
+    let head_bytes = head.len()
+    Model {
+        config: meta.config,
+        buf: buf,
+        file_len: file_len,
+        head: head,
+        head_bytes: head_bytes,
+        weights: meta.weights,
+        names: meta.names,
+        refs: meta.refs,
+    }
+}
+
+/// The text `blood_cpp info` prints. Floats print as their `to_bits()` integers.
+pub fn Model.info_text(m: Model) -> str {
+    let c = m.config
+    let s: str = ""
+    s.push("layers ${c.layers}\nn_embd ${c.n_embd}\nn_ff ${c.n_ff}\nheads ${c.heads}\nkv_heads ${c.kv_heads}\n")
+    s.push("head_dim ${c.head_dim}\nn_vocab ${c.n_vocab}\nbos ${c.bos}\neos ${c.eos}\n")
+    s.push("rope_base_bits ${c.rope_base.to_bits()}\nnorm_eps_bits ${c.norm_eps.to_bits()}\ndata_offset ${c.data_offset}\n")
+    s.push("tensors ${m.refs.len()}\n")
+    for ty in [0u32, 2u32, 3u32, 14u32] {
+        let count: u64 = 0
+        for r in m.refs { if r.ggml_type == ty { count += 1 } }
+        if count > 0 { s.push("type $ty count $count\n") }
+    }
+    for i in 0u64..m.refs.len() {
+        let r = m.refs[i]
+        s.push("tensor ${m.names[i]} ${r.ggml_type} ${r.n_in} ${r.n_out} ${r.row_bytes} ${r.off}\n")
+    }
+    s
+}

@@ -1,0 +1,138 @@
+namespace bcpp
+
+priv const M1: str = "models/l32-1b-q4_0.gguf"
+priv const M3: str = "models/l32-3b-q4_0.gguf"
+
+/// The real 1B model, whose header is the base for broken copies.
+priv fn head_1b() -> Model needs { GpuSys } fails { GpuError } {
+    let g = Gpu.open()?
+    Model.open(g, M1)?
+}
+
+/// The error text `parse_meta` gives, or "none".
+priv fn parse_error(head: [u8], file_len: u64) -> str {
+    try { let _m = parse_meta(head, file_len)?; "none" } catch { GpuError { message } => message }
+}
+
+/// Byte offset of the `elem_type` field of tensor `name` in `head`.
+priv fn type_offset(head: [u8], name: str) -> u64 {
+    let info = gguf.inspect(head, 0)
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        if t.name.to_str(head) is .Some(n) {
+            if n == name { return t.name.offset + t.name.len + 4 + 8 * t.n_dims.to_u64() }
+        }
+    }
+    0
+}
+
+priv fn name_offset(head: [u8], name: str) -> u64 {
+    let info = gguf.inspect(head, 0)
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        if t.name.to_str(head) is .Some(n) {
+            if n == name { return t.name.offset }
+        }
+    }
+    0
+}
+
+test "1B opens with the right config and weights" {
+    provide { GpuSys } {
+        let m = head_1b()?
+        let c = m.config
+        assert c.layers == 16 && c.n_embd == 2048 && c.n_ff == 8192
+        assert c.heads == 32 && c.kv_heads == 8 && c.head_dim == 64 && c.n_vocab == 128256
+        assert c.bos == 128000 && c.eos == 128009 && c.data_offset == 7831552
+        assert c.rope_base.to_bits() == 1223959552u32 && c.norm_eps.to_bits() == 925353388u32
+        assert m.file_len == 773025920 && m.head_bytes == m.head.len()
+        assert m.refs.len() == 147 && m.weights.layers.len() == 16
+        let w = m.weights
+        assert w.token_embd.ggml_type == 14 && w.token_embd.row_bytes == 1680 && w.token_embd.off == 7831680
+        assert w.output.off == w.token_embd.off
+        assert w.rope_freqs.n_in == 32 && w.rope_freqs.n_out == 1 && w.rope_freqs.row_bytes == 128
+        let l0 = w.layers[0]
+        assert l0.ffn_down.ggml_type == 3 && l0.ffn_down.n_in == 8192 && l0.ffn_down.n_out == 2048
+        assert l0.attn_k.n_out == 512 && l0.attn_k.row_bytes == 1152
+        assert w.output_norm.off == 773017728
+    }
+}
+
+test "3B opens with the right config" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, M3)?
+        let c = m.config
+        assert c.layers == 28 && c.n_embd == 3072 && c.heads == 24 && c.kv_heads == 8 && c.head_dim == 128
+        assert c.data_offset == 7837984 && m.refs.len() == 255 && m.weights.layers.len() == 28
+        assert m.weights.token_embd.row_bytes == 2520 && m.weights.rope_freqs.n_in == 64
+    }
+}
+
+test "rejects an architecture other than llama" {
+    provide { GpuSys } {
+        let m = head_1b()?
+        let h = m.head.clone()
+        assert parse_error(h, m.file_len) == "none"
+        let .Some(sp) = gguf.get_str_span(h, "general.architecture") else { assert false; return }
+        h[sp.offset] = 120u8
+        assert parse_error(h, m.file_len).contains("unsupported architecture xlama")
+    }
+}
+
+test "rejects an unsupported tensor type" {
+    provide { GpuSys } {
+        let m = head_1b()?
+        let h = m.head.clone()
+        let at = type_offset(h, "output_norm.weight")
+        assert at > 0 && h[at] == 0u8
+        h[at] = 1u8
+        assert parse_error(h, m.file_len).contains("unsupported tensor type 1 in output_norm.weight")
+    }
+}
+
+test "rejects a token_embd that is not Q6_K" {
+    provide { GpuSys } {
+        let m = head_1b()?
+        let h = m.head.clone()
+        let at = type_offset(h, "token_embd.weight")
+        assert at > 0 && h[at] == 14u8
+        h[at] = 2u8
+        assert parse_error(h, m.file_len).contains("token_embd.weight has type 2")
+    }
+}
+
+test "rejects a missing tensor" {
+    provide { GpuSys } {
+        let m = head_1b()?
+        let h = m.head.clone()
+        let at = name_offset(h, "blk.3.ffn_up.weight")
+        assert at > 0
+        h[at] = 88u8
+        assert parse_error(h, m.file_len).contains("missing tensor blk.3.ffn_up.weight")
+        let h2 = m.head.clone()
+        h2[name_offset(h2, "rope_freqs.weight")] = 88u8
+        assert parse_error(h2, m.file_len).contains("missing tensor rope_freqs.weight")
+    }
+}
+
+test "rejects a truncated file and a bad magic number on disk" {
+    provide { GpuSys, std.sys.Host } {
+        let m = head_1b()?
+        let n = m.config.data_offset + 4096
+        let cut: Vec<u8> = m.head.view_of()[0..n].to_vec()
+        let bad = cut.clone()
+        bad[0] = 88u8
+        let dir = std.test.TempDir.with_prefix("bcpp-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p_cut = dir.join("cut.gguf")?
+        let p_bad = dir.join("bad.gguf")?
+        std.sys.Fs.write_atomic(p_cut, cut)?
+        std.sys.Fs.write_atomic(p_bad, bad)?
+        let g = Gpu.open()?
+        let e_cut = try { let _m = Model.open(g, p_cut)?; "none" } catch { GpuError { message } => message }
+        let e_bad = try { let _m = Model.open(g, p_bad)?; "none" } catch { GpuError { message } => message }
+        assert e_cut.contains("truncated GGUF file")
+        assert e_bad.contains("bad magic")
+    }
+}
