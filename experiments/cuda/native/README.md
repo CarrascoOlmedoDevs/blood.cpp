@@ -59,3 +59,5 @@ Validation:
 - Against llama.cpp the short runs matched 20/20 IDs for one agent, 160/160 for eight and 291/320 for sixteen. The first step matched 15/16 at batch 16. Greedy continuations diverge after a different token. The exact numerical cause remains unresolved. No model-wide equivalence claim.
 - Five tokenization fixtures matched llama-tokenize. The local NervoDive client received a text completion through the one-request adapter. Invalid batch size, out-of-range token and truncated model were rejected.
 - An early comparison counted the private seed in the prefix as well. The isolated history test exposed it. Both runners were corrected and the affected measurements discarded. Use the branch tip.
+
+See [BloodFlow CUDA trials](BLOODFLOW.md) for optional parallel prefill, CUDA Graphs, Tensor Cores, GPU greedy sampling and matched measurements.
